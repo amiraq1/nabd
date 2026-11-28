@@ -176,6 +176,13 @@ type uiModel struct {
 	lastTurnDuration    time.Duration
 	hasLastTurnDuration bool
 	runToolForTest      func(ctx context.Context, reg *tools.Registry, tc ToolCall, approval *tools.Approval) string
+
+	// Inline Mode state (primary terminal scrollback without alt-screen).
+	inline                  bool
+	printedMsgCount         int
+	pendingInlinePrints     []string
+	termHeight              int
+	approvalOverflowPrinted bool
 }
 
 func buildSystemPrompt(reg *tools.Registry) string {
@@ -342,7 +349,11 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 }
 
 func (m uiModel) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.textArea.Focus(), m.spinner.Tick)
+	base := tea.Batch(textinput.Blink, m.textArea.Focus(), m.spinner.Tick)
+	if !m.inline {
+		return base
+	}
+	return tea.Batch(base, m.startupInlinePrintCmd())
 }
 
 type llmResponseMsg struct {
@@ -367,8 +378,20 @@ type clipboardResultMsg struct {
 }
 
 func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.updateState(msg)
+	um, ok := next.(uiModel)
+	if !ok {
+		return next, cmd
+	}
+	return um.finishInlineCmd(cmd)
+}
+
+func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.MouseMsg:
+		if m.inline && m.pendingDisclosure == nil {
+			return m, nil
+		}
 		if msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
@@ -411,7 +434,16 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Type == tea.KeyCtrlO {
-			if visibleExpandableToolIndex(m.messages) >= 0 {
+			idx := visibleExpandableToolIndex(m.messages)
+			if m.inline {
+				if idx >= 0 {
+					m.queueInlineExpandedTool(idx)
+				} else {
+					m.status = "No tool output to expand"
+				}
+				return m, nil
+			}
+			if idx >= 0 {
 				m.expandLastTool = !m.expandLastTool
 			} else {
 				m.expandLastTool = false
@@ -427,7 +459,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				m.messages = append(m.messages, *m.pendingDisclosure)
-				m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, false)
+				m.pruneMessages(false)
 				m.pendingDisclosure = nil
 				m.pendingTools = m.pendingTools[1:]
 				m.refresh()
@@ -464,6 +496,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			tc := m.pendingTools[0]
 			if key == "y" || key == "yes" {
 				m.awaitingApproval = false
+				m.approvalOverflowPrinted = false
 				if !m.approvalStillValid() {
 					m.appendPreviewInvalidError(tc)
 					return m.advance()
@@ -488,6 +521,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if key == "n" || key == "no" {
 				m.awaitingApproval = false
+				m.approvalOverflowPrinted = false
 				m.approval = approvalPreview{}
 				m.pendingTools = m.pendingTools[1:]
 				content := "Rejected by user."
@@ -634,12 +668,16 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.executeLocalCommand(input)
 		}
 	case tea.WindowSizeMsg:
+		m.termHeight = msg.Height
 		m.viewport.Width = max(20, msg.Width)
 		m.baseHeight = max(1, msg.Height-8)
 		m.textInput.Width = max(10, msg.Width-4)
 		m.textArea.SetWidth(max(10, msg.Width-4))
 		m.adjustViewportHeight()
 		m.refresh()
+		if m.inline && m.awaitingApproval && len(m.pendingTools) > 0 {
+			m.queueInlineApprovalOverflowPreview(m.pendingTools[0])
+		}
 	case llmResponseMsg:
 		if msg.gen != m.taskGen {
 			return m, nil
@@ -647,7 +685,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finishRequest()
 		m.cache.observe(msg.usage)
 		m.messages = append(m.messages, msg.assistantMsg)
-		m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, m.awaitingApproval || m.pendingDisclosure != nil)
+		m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 		m.iteration++
 		if len(msg.assistantMsg.ToolCalls) == 0 {
 			m.completeTurnTimer()
@@ -731,7 +769,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_ = m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(msg.toolMsg.Content), string(m.autoApprove), true)
 			}
 			m.messages = append(m.messages, msg.toolMsg)
-			m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, m.awaitingApproval || m.pendingDisclosure != nil)
+			m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 			if len(m.pendingTools) > 0 {
 				m.pendingTools = m.pendingTools[1:]
 			}
@@ -850,9 +888,13 @@ func (m uiModel) advance() (tea.Model, tea.Cmd) {
 		}
 
 		m.awaitingApproval = true
+		m.approvalOverflowPrinted = false
 		m.approval = preview
 		m.status = "Approval required [y/n]"
 		m.refresh()
+		if m.inline {
+			m.queueInlineApprovalOverflowPreview(next)
+		}
 		return m, nil
 	}
 	m.approval = approvalPreview{}
@@ -972,6 +1014,7 @@ func (m *uiModel) cancelActiveTask() {
 	m.taskGen++
 	m.pendingTools = nil
 	m.awaitingApproval = false
+	m.approvalOverflowPrinted = false
 	m.approval = approvalPreview{}
 	m.pendingDisclosure = nil
 	m.autoConfirm = nil
@@ -1004,6 +1047,9 @@ func (m uiModel) startLLM() (tea.Model, tea.Cmd) {
 }
 
 func (m uiModel) View() string {
+	if m.inline {
+		return m.inlineView()
+	}
 	var b strings.Builder
 	b.WriteString(renderHeader(&m, m.viewport.Width) + "\n")
 	b.WriteString(m.viewport.View() + "\n")
@@ -1046,6 +1092,9 @@ func (m *uiModel) refreshDisclosure() {
 	if m.pendingDisclosure == nil || len(m.pendingTools) == 0 {
 		return
 	}
+	if m.inline && m.termHeight > 0 {
+		m.viewport.Height = m.inlineDisclosureViewportHeight()
+	}
 	width := max(1, m.viewport.Width-2)
 	if width > 64 {
 		width = 64
@@ -1073,6 +1122,9 @@ func (m *uiModel) refreshDisclosure() {
 func (m *uiModel) refresh() {
 	if m.pendingDisclosure != nil {
 		m.refreshDisclosure()
+		return
+	}
+	if m.inline {
 		return
 	}
 	if shouldShowWelcome(m) {
@@ -1292,6 +1344,12 @@ func (m *uiModel) maxPaletteRows() int {
 }
 
 func (m *uiModel) adjustViewportHeight() {
+	if m.inline {
+		if m.pendingDisclosure != nil {
+			m.viewport.Height = m.inlineDisclosureViewportHeight()
+		}
+		return
+	}
 	prevHeight := m.viewport.Height
 	if m.baseHeight <= 0 {
 		m.baseHeight = max(1, m.viewport.Height)
@@ -1309,6 +1367,15 @@ func (m *uiModel) adjustViewportHeight() {
 }
 
 func (m uiModel) executeLocalCommand(input string) (tea.Model, tea.Cmd) {
+	next, cmd := m.executeLocalCommandState(input)
+	um, ok := next.(uiModel)
+	if !ok {
+		return next, cmd
+	}
+	return um.finishInlineCmd(cmd)
+}
+
+func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return m, nil
@@ -1335,6 +1402,10 @@ func (m uiModel) executeLocalCommand(input string) (tea.Model, tea.Cmd) {
 		m.cancelCopy()
 		m.cache.reset()
 		m.messages = []Message{{Role: "system", Content: buildSystemPrompt(m.registry)}}
+		if m.inline {
+			m.printedMsgCount = 1
+			m.pendingInlinePrints = []string{renderInlineSessionCleared(m.renderWidth())}
+		}
 		if m.projectCtx.HasRules() {
 			m.messages = append(m.messages, Message{
 				Role:    "local",
@@ -1418,7 +1489,7 @@ func (m uiModel) executeLocalCommand(input string) (tea.Model, tea.Cmd) {
 				m.refresh()
 				return m, nil
 			}
-			m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, m.awaitingApproval || m.pendingDisclosure != nil)
+			m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 			m.messages = append(m.messages,
 				Message{Role: "local", Content: fmt.Sprintf("Project command /%s (source: %s; untrusted repository template)", cmd.Name, cmd.SourcePath)},
 				Message{Role: "user", Content: expanded},
@@ -1435,7 +1506,7 @@ func (m uiModel) executeLocalCommand(input string) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, m.awaitingApproval || m.pendingDisclosure != nil)
+	m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 	m.messages = append(m.messages, Message{Role: "user", Content: input})
 	m.clearInput()
 	m.taskGen++
@@ -1801,6 +1872,15 @@ func mouseTrackingEnabled(getenv func(string) string) bool {
 }
 
 func programOptions(ttyOut io.Writer, getenv func(string) string) []tea.ProgramOption {
+	return programOptionsWithArgs(nil, ttyOut, getenv)
+}
+
+func programOptionsWithArgs(args []string, ttyOut io.Writer, getenv func(string) string) []tea.ProgramOption {
+	if inlineModeEnabled(args, getenv) {
+		return []tea.ProgramOption{
+			tea.WithOutput(ttyOut),
+		}
+	}
 	opts := []tea.ProgramOption{
 		tea.WithAltScreen(),
 		tea.WithOutput(ttyOut),
@@ -1812,7 +1892,17 @@ func programOptions(ttyOut io.Writer, getenv func(string) string) []tea.ProgramO
 }
 
 func programInputOptions(in io.Reader, ttyOut io.Writer, getenv func(string) string) []tea.ProgramOption {
-	opts := programOptions(ttyOut, getenv)
+	return programInputOptionsWithArgs(nil, in, ttyOut, getenv)
+}
+
+func programInputOptionsWithArgs(args []string, in io.Reader, ttyOut io.Writer, getenv func(string) string) []tea.ProgramOption {
+	opts := programOptionsWithArgs(args, ttyOut, getenv)
+	if inlineModeEnabled(args, getenv) {
+		if in != nil && in != os.Stdin {
+			opts = append(opts, tea.WithInput(in))
+		}
+		return opts
+	}
 	if mouseTrackingEnabled(getenv) && in != nil {
 		if f, ok := in.(*os.File); ok {
 			opts = append(opts, tea.WithInput(newSGRMouseFile(f)))
@@ -1946,10 +2036,12 @@ func main() {
 		}
 	}
 	ttyOut := newSyncTTYWriter(os.Stdout)
+	inline := inlineModeEnabled(os.Args[1:], os.Getenv)
 	model := initialModel(reg, client, autoMode)
 	model.ttyWriter = ttyOut
 	model.setKeySource(keySource)
-	p := tea.NewProgram(model, programInputOptions(os.Stdin, ttyOut, os.Getenv)...)
+	model.setInlineMode(inline)
+	p := tea.NewProgram(model, programInputOptionsWithArgs(os.Args[1:], os.Stdin, ttyOut, os.Getenv)...)
 	_, runErr := p.Run()
 	model.lifecycle.stop()
 	if !model.lifecycle.wait(5 * time.Second) {

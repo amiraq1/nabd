@@ -1299,6 +1299,44 @@ func renderExpandedToolTree(rawContent, disp, indent string, width int) string {
 	return b.String()
 }
 
+func renderExpandedToolMessage(msg Message, toolName string, width int, showCollapseHint bool) string {
+	if width <= 0 {
+		width = 80
+	}
+	disp := msg.Display
+	if disp == "" {
+		disp = truncate(msg.Content, maxUIDisplayChars)
+	}
+	disp = sanitizeForDisplay(disp)
+	prefix, indent := toolStatusPrefix(msg)
+	badge := renderToolBadge(toolName)
+	headerCore := badge + " " + renderStyledSpan(toolNameStyle, disp)
+	bannerText := "─── Full Output ───"
+	if isASCIIMode() {
+		bannerText = "--- Full Output ---"
+	}
+	if availBanner := max(1, width-lipgloss.Width(indent)); lipgloss.Width(bannerText) > availBanner {
+		bannerText = truncateEndWithEllipsis(bannerText, availBanner)
+	}
+	banner := renderStyledSpan(toolHintStyle, bannerText)
+
+	var b strings.Builder
+	if showCollapseHint {
+		collapseHint := renderStyledSpan(toolHintStyle, "(Ctrl+O to collapse)")
+		if lipgloss.Width(prefix)+lipgloss.Width(headerCore)+2+lipgloss.Width(collapseHint) <= width {
+			b.WriteString(wrapIndented(prefix, indent, headerCore+"  "+collapseHint, width) + "\n")
+		} else {
+			b.WriteString(wrapIndented(prefix, indent, headerCore, width) + "\n")
+			b.WriteString(wrapIndented(indent, indent, collapseHint, width) + "\n")
+		}
+	} else {
+		b.WriteString(wrapIndented(prefix, indent, headerCore, width) + "\n")
+	}
+	b.WriteString(wrapIndented(indent, indent, banner, width) + "\n")
+	b.WriteString(renderExpandedToolTree(msg.Content, disp, indent, width))
+	return b.String()
+}
+
 func renderToolMessage(msg Message, width int, showCtrlO bool, expanded bool) string {
 	return renderToolMessageWithName(msg, resolveToolName(msg, nil), width, showCtrlO, expanded)
 }
@@ -1317,27 +1355,7 @@ func renderToolMessageWithName(msg Message, toolName string, width int, showCtrl
 	eligible := isExpandableToolOutput(msg)
 
 	if showCtrlO && expanded && eligible {
-		collapseHint := renderStyledSpan(toolHintStyle, "(Ctrl+O to collapse)")
-		headerCore := badge + " " + renderStyledSpan(toolNameStyle, disp)
-		bannerText := "─── Full Output ───"
-		if isASCIIMode() {
-			bannerText = "--- Full Output ---"
-		}
-		if availBanner := max(1, width-lipgloss.Width(indent)); lipgloss.Width(bannerText) > availBanner {
-			bannerText = truncateEndWithEllipsis(bannerText, availBanner)
-		}
-		banner := renderStyledSpan(toolHintStyle, bannerText)
-
-		var b strings.Builder
-		if lipgloss.Width(prefix)+lipgloss.Width(headerCore)+2+lipgloss.Width(collapseHint) <= width {
-			b.WriteString(wrapIndented(prefix, indent, headerCore+"  "+collapseHint, width) + "\n")
-		} else {
-			b.WriteString(wrapIndented(prefix, indent, headerCore, width) + "\n")
-			b.WriteString(wrapIndented(indent, indent, collapseHint, width) + "\n")
-		}
-		b.WriteString(wrapIndented(indent, indent, banner, width) + "\n")
-		b.WriteString(renderExpandedToolTree(msg.Content, disp, indent, width))
-		return b.String()
+		return renderExpandedToolMessage(msg, toolName, width, true)
 	}
 
 	summaryText := disp

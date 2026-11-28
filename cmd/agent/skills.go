@@ -865,7 +865,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		shortHash = shortHash[:12]
 	}
 
-	m.messages = pruneSessionMessages(m.messages, defaultSessionUnitsLimit, m.awaitingApproval || m.pendingDisclosure != nil)
+	m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 	m.messages = append(m.messages,
 		Message{
 			Role:    "local",
