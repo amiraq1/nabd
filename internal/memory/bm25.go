@@ -11,11 +11,14 @@ import (
 )
 
 const (
-	bm25K1      = 1.5
-	bm25B       = 0.75
-	weightTitle = 2.0
-	weightTags  = 1.5
-	weightBody  = 1.0
+	bm25K1            = 1.5
+	bm25B             = 0.75
+	weightTitle       = 2.0
+	weightTags        = 1.5
+	weightBody        = 1.0
+	subTokenWeight    = 0.9
+	prefixMatchWeight = 0.7
+	minPrefixRunes    = 3
 )
 
 func isArabicDiacritic(r rune) bool {
@@ -69,25 +72,243 @@ type scoredEntry struct {
 	createdAt time.Time
 }
 
+type fieldCounts struct {
+	exact map[string]int
+	sub   map[string]int
+}
+
+func (fc fieldCounts) exactScore(term string) float64 {
+	return float64(fc.exact[term]) + subTokenWeight*float64(fc.sub[term])
+}
+
 type indexedDoc struct {
 	entry     Entry
 	createdAt time.Time
-	titleTF   map[string]int
-	tagsTF    map[string]int
-	bodyTF    map[string]int
+	title     fieldCounts
+	tags      fieldCounts
+	body      fieldCounts
 	docLen    float64
 }
 
-func countTokens(tokens []string) (map[string]int, int) {
-	tf := make(map[string]int, len(tokens))
-	for _, tok := range tokens {
-		tf[tok]++
+// splitMixedAlnum splits a lowercase token along letter/number boundaries
+// (keeping combining non-spacing marks attached to their base run) and
+// returns deduplicated sub-parts only when the token mixes letters and numbers.
+func splitMixedAlnum(tok string) []string {
+	const (
+		runNone = iota
+		runLetter
+		runDigit
+	)
+	var parts []string
+	var cur strings.Builder
+	curKind := runNone
+	hasLetter := false
+	hasDigit := false
+
+	flush := func() {
+		if cur.Len() > 0 {
+			parts = append(parts, cur.String())
+			cur.Reset()
+		}
 	}
-	return tf, len(tokens)
+
+	for _, r := range tok {
+		var nextKind int
+		switch {
+		case unicode.IsNumber(r):
+			nextKind = runDigit
+			hasDigit = true
+		case unicode.IsLetter(r):
+			nextKind = runLetter
+			hasLetter = true
+		case unicode.Is(unicode.Mn, r):
+			// Keep non-spacing combining marks attached to the active run.
+			if curKind != runNone {
+				cur.WriteRune(r)
+			}
+			continue
+		default:
+			flush()
+			curKind = runNone
+			continue
+		}
+		if curKind != runNone && curKind != nextKind {
+			flush()
+		}
+		curKind = nextKind
+		cur.WriteRune(r)
+	}
+	flush()
+
+	if !hasLetter || !hasDigit || len(parts) < 2 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(parts))
+	unique := parts[:0]
+	for _, p := range parts {
+		if p == tok {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	return unique
+}
+
+func indexFieldTokens(texts ...string) (fieldCounts, int) {
+	exact := make(map[string]int)
+	var sub map[string]int
+	total := 0
+	for _, text := range texts {
+		for _, tok := range Tokenize(text) {
+			exact[tok]++
+			total++
+			for _, part := range splitMixedAlnum(tok) {
+				if sub == nil {
+					sub = make(map[string]int)
+				}
+				sub[part]++
+			}
+		}
+	}
+	return fieldCounts{exact: exact, sub: sub}, total
+}
+
+func expandQueryTerms(query string) []string {
+	rawQ := Tokenize(query)
+	if len(rawQ) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawQ))
+	qTerms := make([]string, 0, len(rawQ))
+	add := func(term string) {
+		if _, dup := seen[term]; dup {
+			return
+		}
+		seen[term] = struct{}{}
+		qTerms = append(qTerms, term)
+	}
+	for _, qt := range rawQ {
+		add(qt)
+		for _, part := range splitMixedAlnum(qt) {
+			add(part)
+		}
+	}
+	return qTerms
+}
+
+func countPrefixMatches(exactTF map[string]int, queryTerm string) int {
+	total := 0
+	for tok, cnt := range exactTF {
+		if strings.HasPrefix(tok, queryTerm) {
+			total += cnt
+			continue
+		}
+		// Only inspect sub-parts if the full token itself did not start with queryTerm
+		// so a mixed token like "qwen3" is never counted twice for "qwe".
+		for _, sub := range splitMixedAlnum(tok) {
+			if strings.HasPrefix(sub, queryTerm) {
+				total += cnt
+				break
+			}
+		}
+	}
+	return total
+}
+
+func (d indexedDoc) exactPseudoTF(term string) float64 {
+	return weightTitle*d.title.exactScore(term) +
+		weightTags*d.tags.exactScore(term) +
+		weightBody*d.body.exactScore(term)
+}
+
+func (d indexedDoc) prefixPseudoTF(term string) float64 {
+	return weightTitle*float64(countPrefixMatches(d.title.exact, term)) +
+		weightTags*float64(countPrefixMatches(d.tags.exact, term)) +
+		weightBody*float64(countPrefixMatches(d.body.exact, term))
+}
+
+func bm25TFNorm(pseudoTF, docLen, avgdl float64) float64 {
+	normFactor := 1.0 - bm25B + bm25B*(docLen/avgdl)
+	return (pseudoTF * (bm25K1 + 1.0)) / (pseudoTF + bm25K1*normFactor)
+}
+
+func scoreQueryTerm(
+	docs []indexedDoc,
+	avgdl float64,
+	qt string,
+	exactTFs, prefixTFs, prefixScores, docScores []float64,
+) {
+	clear(exactTFs)
+	clear(prefixTFs)
+	clear(prefixScores)
+
+	allowPrefix := utf8.RuneCountInString(qt) >= minPrefixRunes
+	docFreq := 0
+	for i := range docs {
+		if tf := docs[i].exactPseudoTF(qt); tf > 0 {
+			exactTFs[i] = tf
+			docFreq++
+			continue
+		}
+		if allowPrefix {
+			if tf := docs[i].prefixPseudoTF(qt); tf > 0 {
+				prefixTFs[i] = tf
+				docFreq++
+			}
+		}
+	}
+	if docFreq == 0 {
+		return
+	}
+
+	nDocs := float64(len(docs))
+	idf := math.Log((nDocs-float64(docFreq)+0.5)/(float64(docFreq)+0.5) + 1.0)
+
+	var minExact, maxPrefix float64
+	for i := range docs {
+		if exactTFs[i] > 0 {
+			s := idf * bm25TFNorm(exactTFs[i], docs[i].docLen, avgdl)
+			docScores[i] += s
+			if minExact == 0 || s < minExact {
+				minExact = s
+			}
+			continue
+		}
+		if prefixTFs[i] > 0 {
+			s := prefixMatchWeight * idf * bm25TFNorm(prefixTFs[i], docs[i].docLen, avgdl)
+			prefixScores[i] = s
+			if s > maxPrefix {
+				maxPrefix = s
+			}
+		}
+	}
+	if maxPrefix == 0 {
+		return
+	}
+
+	scale := 1.0
+	if minExact > 0 {
+		// Cap prefix matches strictly below the weakest exact match for this term
+		// regardless of document length or field weights.
+		if capScore := prefixMatchWeight * minExact; maxPrefix > capScore {
+			scale = capScore / maxPrefix
+		}
+	}
+	for i, ps := range prefixScores {
+		if ps > 0 {
+			docScores[i] += ps * scale
+		}
+	}
 }
 
 // SearchEntries ranks entries matching query using field-weighted Okapi BM25
-// (k1=1.5, b=0.75; weights title=2.0, tags=1.5, body=1.0).
+// (k1=1.5, b=0.75; weights title=2.0, tags=1.5, body=1.0), expanding mixed
+// letter/number boundaries and falling back to prefix matching for >=3-rune terms.
 // Ordering is deterministic: score desc, created_at desc, id asc.
 func SearchEntries(entries []Entry, query, kindFilter string, maxResults int) ([]SearchMatch, int) {
 	if maxResults <= 0 {
@@ -97,18 +318,9 @@ func SearchEntries(entries []Entry, query, kindFilter string, maxResults int) ([
 		maxResults = MaxSearchResults
 	}
 
-	rawQ := Tokenize(query)
-	if len(rawQ) == 0 {
+	qTerms := expandQueryTerms(query)
+	if len(qTerms) == 0 {
 		return []SearchMatch{}, 0
-	}
-	seenQ := make(map[string]struct{}, len(rawQ))
-	qTerms := make([]string, 0, len(rawQ))
-	for _, qt := range rawQ {
-		if _, dup := seenQ[qt]; dup {
-			continue
-		}
-		seenQ[qt] = struct{}{}
-		qTerms = append(qTerms, qt)
 	}
 
 	docs := make([]indexedDoc, 0, len(entries))
@@ -117,24 +329,17 @@ func SearchEntries(entries []Entry, query, kindFilter string, maxResults int) ([
 		if kindFilter != "" && string(e.Kind) != kindFilter {
 			continue
 		}
-		titleTF, titleLen := countTokens(Tokenize(e.Title))
-		tagsTF := make(map[string]int)
-		tagsLen := 0
-		for _, tag := range e.Tags {
-			for _, tok := range Tokenize(tag) {
-				tagsTF[tok]++
-				tagsLen++
-			}
-		}
-		bodyTF, bodyLen := countTokens(Tokenize(e.Body))
+		titleCounts, titleLen := indexFieldTokens(e.Title)
+		tagsCounts, tagsLen := indexFieldTokens(e.Tags...)
+		bodyCounts, bodyLen := indexFieldTokens(e.Body)
 		dLen := weightTitle*float64(titleLen) + weightTags*float64(tagsLen) + weightBody*float64(bodyLen)
 		parsedAt, _ := time.Parse(time.RFC3339, e.CreatedAt)
 		docs = append(docs, indexedDoc{
 			entry:     e,
 			createdAt: parsedAt,
-			titleTF:   titleTF,
-			tagsTF:    tagsTF,
-			bodyTF:    bodyTF,
+			title:     titleCounts,
+			tags:      tagsCounts,
+			body:      bodyCounts,
 			docLen:    dLen,
 		})
 		totalDocLen += dLen
@@ -149,40 +354,20 @@ func SearchEntries(entries []Entry, query, kindFilter string, maxResults int) ([
 		avgdl = 1
 	}
 
-	df := make(map[string]int, len(qTerms))
+	docScores := make([]float64, nDocs)
+	exactTFs := make([]float64, nDocs)
+	prefixTFs := make([]float64, nDocs)
+	prefixScores := make([]float64, nDocs)
 	for _, qt := range qTerms {
-		count := 0
-		for i := range docs {
-			if docs[i].titleTF[qt] > 0 || docs[i].tagsTF[qt] > 0 || docs[i].bodyTF[qt] > 0 {
-				count++
-			}
-		}
-		df[qt] = count
+		scoreQueryTerm(docs, avgdl, qt, exactTFs, prefixTFs, prefixScores, docScores)
 	}
 
 	scored := make([]scoredEntry, 0, nDocs)
 	for i := range docs {
-		var score float64
-		normFactor := 1.0 - bm25B + bm25B*(docs[i].docLen/avgdl)
-		for _, qt := range qTerms {
-			docFreq := df[qt]
-			if docFreq == 0 {
-				continue
-			}
-			pseudoTF := weightTitle*float64(docs[i].titleTF[qt]) +
-				weightTags*float64(docs[i].tagsTF[qt]) +
-				weightBody*float64(docs[i].bodyTF[qt])
-			if pseudoTF == 0 {
-				continue
-			}
-			idf := math.Log((float64(nDocs)-float64(docFreq)+0.5)/(float64(docFreq)+0.5) + 1.0)
-			tfNorm := (pseudoTF * (bm25K1 + 1.0)) / (pseudoTF + bm25K1*normFactor)
-			score += idf * tfNorm
-		}
-		if score > 0 {
+		if docScores[i] > 0 {
 			scored = append(scored, scoredEntry{
 				entry:     docs[i].entry,
-				score:     score,
+				score:     docScores[i],
 				createdAt: docs[i].createdAt,
 			})
 		}
