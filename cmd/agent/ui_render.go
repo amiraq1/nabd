@@ -632,6 +632,45 @@ var (
 	boldRegex       = regexp.MustCompile(`\*\*([^*]+)\*\*`)
 )
 
+// fenceOpenPrefix checks whether trimmed starts a Markdown fenced code block
+// (at least 3 backticks with no backticks in info string, or at least 3 tildes).
+func fenceOpenPrefix(trimmed string) (char byte, length int, lang string, ok bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, "", false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	count := 0
+	for count < len(trimmed) && trimmed[count] == ch {
+		count++
+	}
+	if count < 3 {
+		return 0, 0, "", false
+	}
+	info := trimmed[count:]
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return 0, 0, "", false
+	}
+	return ch, count, info, true
+}
+
+// fenceCloseMatch checks whether trimmed closes an active Markdown fence of (char, minLen).
+func fenceCloseMatch(trimmed string, char byte, minLen int) bool {
+	if len(trimmed) < minLen || trimmed[0] != char {
+		return false
+	}
+	count := 0
+	for count < len(trimmed) && trimmed[count] == char {
+		count++
+	}
+	if count < minLen {
+		return false
+	}
+	return strings.TrimSpace(trimmed[count:]) == ""
+}
+
 // renderMarkdownSafe renders lightweight markdown (headings, code blocks, bullet points,
 // inline code) strictly AFTER the text has been sanitized via sanitizeForDisplay.
 func renderMarkdownSafe(rawText string, width int) string {
@@ -640,22 +679,26 @@ func renderMarkdownSafe(rawText string, width int) string {
 	if width <= 0 {
 		width = 80
 	}
+	reshapeArabic := arabicReshapeEnabled()
 
 	lines := strings.Split(clean, "\n")
 	var b strings.Builder
 	inCodeBlock := false
+	var fenceChar byte
+	fenceLen := 0
 	var codeLang string
 	var codeBuffer strings.Builder
 
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 
-		// Check fenced code block boundary
+		// Check fenced code block boundary (respecting fence length and tilde/backtick rules).
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			if inCodeBlock {
-				// Close code block
+		if inCodeBlock {
+			if fenceCloseMatch(trimmed, fenceChar, fenceLen) {
 				inCodeBlock = false
+				fenceChar = 0
+				fenceLen = 0
 				codeContent := strings.TrimRight(codeBuffer.String(), "\n")
 				renderedBlock := mdCodeBlockStyle.Render(codeContent)
 				if codeLang != "" {
@@ -664,42 +707,70 @@ func renderMarkdownSafe(rawText string, width int) string {
 				b.WriteString(renderedBlock + "\n")
 				codeBuffer.Reset()
 				codeLang = ""
-			} else {
-				// Open code block
-				inCodeBlock = true
-				codeLang = strings.TrimPrefix(trimmed, "```")
-				codeBuffer.Reset()
+				continue
 			}
+			codeBuffer.WriteString(line + "\n")
 			continue
 		}
-
-		if inCodeBlock {
-			codeBuffer.WriteString(line + "\n")
+		if ch, flen, info, ok := fenceOpenPrefix(trimmed); ok {
+			inCodeBlock = true
+			fenceChar = ch
+			fenceLen = flen
+			codeLang = info
+			codeBuffer.Reset()
 			continue
 		}
 
 		// Heading 1
 		if strings.HasPrefix(line, "# ") {
 			title := strings.TrimPrefix(line, "# ")
-			b.WriteString(mdHeading1Style.Render("# "+title) + "\n")
+			if reshapeArabic && needsArabicDisplay(title) {
+				b.WriteString(renderArabicHeading("# ", title, lipgloss.NewStyle().Bold(true).Foreground(colorFg), width) + "\n")
+			} else {
+				b.WriteString(mdHeading1Style.Render("# "+title) + "\n")
+			}
 			continue
 		}
 		// Heading 2
 		if strings.HasPrefix(line, "## ") {
 			title := strings.TrimPrefix(line, "## ")
-			b.WriteString(mdHeading2Style.Render("## "+title) + "\n")
+			if reshapeArabic && needsArabicDisplay(title) {
+				b.WriteString(renderArabicHeading("## ", title, lipgloss.NewStyle().Bold(true).Foreground(colorFg), width) + "\n")
+			} else {
+				b.WriteString(mdHeading2Style.Render("## "+title) + "\n")
+			}
 			continue
 		}
 		// Heading 3
 		if strings.HasPrefix(line, "### ") {
 			title := strings.TrimPrefix(line, "### ")
-			b.WriteString(mdHeading3Style.Render("### "+title) + "\n")
+			if reshapeArabic && needsArabicDisplay(title) {
+				b.WriteString(renderArabicHeading("### ", title, lipgloss.NewStyle().Bold(true).Foreground(colorMuted), width) + "\n")
+			} else {
+				b.WriteString(mdHeading3Style.Render("### "+title) + "\n")
+			}
 			continue
 		}
 
 		// Bullet lists
 		if strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "- ") {
 			item := trimmed[2:]
+			if reshapeArabic && needsArabicDisplay(item) {
+				if spans, ok := parseInlineMarkdownSpans(item, ""); ok {
+					bulletPrefix := mdBulletStyle.Render("  • ")
+					if isASCIIMode() {
+						bulletPrefix = mdBulletStyle.Render("  * ")
+					}
+					bulletIndent := strings.Repeat(" ", lipgloss.Width(bulletPrefix))
+					avail := max(1, width-lipgloss.Width(bulletPrefix))
+					wrapped := renderArabicParagraphSpans(spans, avail)
+					b.WriteString(bulletPrefix + wrapped[0] + "\n")
+					for wi := 1; wi < len(wrapped); wi++ {
+						b.WriteString(bulletIndent + wrapped[wi] + "\n")
+					}
+					continue
+				}
+			}
 			itemFormatted := formatInlineMarkdown(item)
 			b.WriteString(mdBulletStyle.Render("  • ") + itemFormatted + "\n")
 			continue
@@ -709,21 +780,67 @@ func renderMarkdownSafe(rawText string, width int) string {
 		if len(trimmed) > 3 && trimmed[0] >= '0' && trimmed[0] <= '9' && trimmed[1] == '.' && trimmed[2] == ' ' {
 			prefix := trimmed[:3]
 			item := trimmed[3:]
+			if reshapeArabic && needsArabicDisplay(item) {
+				if spans, ok := parseInlineMarkdownSpans(item, ""); ok {
+					numPrefix := headerMutedStyle.Render("  " + prefix)
+					numIndent := strings.Repeat(" ", lipgloss.Width(numPrefix))
+					avail := max(1, width-lipgloss.Width(numPrefix))
+					wrapped := renderArabicParagraphSpans(spans, avail)
+					b.WriteString(numPrefix + wrapped[0] + "\n")
+					for wi := 1; wi < len(wrapped); wi++ {
+						b.WriteString(numIndent + wrapped[wi] + "\n")
+					}
+					continue
+				}
+			}
 			itemFormatted := formatInlineMarkdown(item)
 			b.WriteString(headerMutedStyle.Render("  "+prefix) + itemFormatted + "\n")
 			continue
 		}
 
 		// Normal paragraph with inline formatting
+		if reshapeArabic && needsArabicDisplay(line) {
+			if spans, ok := parseInlineMarkdownSpans(line, ""); ok {
+				for _, wl := range renderArabicParagraphSpans(spans, width) {
+					b.WriteString(wl + "\n")
+				}
+				continue
+			}
+		}
 		b.WriteString(formatInlineMarkdown(line) + "\n")
 	}
 
 	// Unclosed code block fallback
 	if inCodeBlock && codeBuffer.Len() > 0 {
+		if codeLang != "" {
+			b.WriteString(mdCodeLangStyle.Render(" "+codeLang) + "\n")
+		}
 		b.WriteString(mdCodeBlockStyle.Render(strings.TrimRight(codeBuffer.String(), "\n")) + "\n")
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderArabicHeading(prefix, title string, style lipgloss.Style, width int) string {
+	sgr := extractStyleSGR(style)
+	spans, ok := parseInlineMarkdownSpans(title, sgr)
+	if !ok {
+		return "\n" + style.Render(prefix+title)
+	}
+	avail := max(1, width-lipgloss.Width(prefix))
+	wrapped := renderArabicParagraphSpans(spans, avail)
+	styledPrefix := prefix
+	if sgr != "" {
+		styledPrefix = sgr + prefix + "\x1b[0m"
+	}
+	indent := strings.Repeat(" ", lipgloss.Width(prefix))
+	var b strings.Builder
+	b.WriteByte('\n')
+	b.WriteString(styledPrefix + wrapped[0])
+	for i := 1; i < len(wrapped); i++ {
+		b.WriteString("\n" + indent + wrapped[i])
+	}
+	return b.String()
 }
 
 // formatInlineMarkdown handles `inline code` and **bold** text.
@@ -740,73 +857,10 @@ func formatInlineMarkdown(s string) string {
 }
 
 // splitByVisualWidth splits a single line (potentially containing ANSI CSI
-// sequences and wide Unicode runes) into chunks each at most maxWidth columns
+// sequences and wide Unicode clusters) into chunks each at most maxWidth columns
 // wide according to lipgloss.Width, preserving active SGR styling across chunks.
 func splitByVisualWidth(s string, maxWidth int) []string {
-	if maxWidth <= 0 {
-		maxWidth = 1
-	}
-	if lipgloss.Width(s) <= maxWidth {
-		return []string{s}
-	}
-
-	var chunks []string
-	var cur strings.Builder
-	curWidth := 0
-	var activeSGR strings.Builder
-
-	flush := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		if activeSGR.Len() > 0 {
-			cur.WriteString("\x1b[0m")
-		}
-		chunks = append(chunks, cur.String())
-		cur.Reset()
-		if activeSGR.Len() > 0 {
-			cur.WriteString(activeSGR.String())
-		}
-		curWidth = 0
-	}
-
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			end := i + 2
-			for end < len(s) && !(s[end] >= 0x40 && s[end] <= 0x7e) {
-				end++
-			}
-			if end < len(s) {
-				end++
-			}
-			seq := s[i:end]
-			cur.WriteString(seq)
-			if strings.HasSuffix(seq, "m") {
-				if seq == "\x1b[0m" || seq == "\x1b[m" {
-					activeSGR.Reset()
-				} else {
-					activeSGR.WriteString(seq)
-				}
-			}
-			i = end
-			continue
-		}
-
-		r, size := utf8.DecodeRuneInString(s[i:])
-		rs := s[i : i+size]
-		rw := lipgloss.Width(rs)
-		if curWidth > 0 && curWidth+rw > maxWidth {
-			flush()
-		}
-		cur.WriteString(rs)
-		curWidth += rw
-		i += size
-		_ = r
-	}
-	if cur.Len() > 0 {
-		chunks = append(chunks, cur.String())
-	}
-	return chunks
+	return splitByVisualWidthClusters(s, maxWidth)
 }
 
 // updateActiveSGR scans s for CSI SGR sequences (\x1b[...m) and returns the
@@ -1502,6 +1556,9 @@ func renderMessageCard(msg Message, width int, isLastTool bool, expanded bool) s
 		content := sanitizeForDisplay(msg.Content)
 		prefix := userPrefixStyle.Render(activePromptGlyph() + "  ")
 		indent := "   "
+		if arabicReshapeEnabled() && needsArabicDisplay(content) {
+			return wrapIndentedArabic(prefix, indent, content, userTextStyle, true, width)
+		}
 		return wrapIndented(prefix, indent, userTextStyle.Render(content), width)
 
 	case "assistant":
@@ -1515,6 +1572,9 @@ func renderMessageCard(msg Message, width int, isLastTool bool, expanded bool) s
 		bar := errorBarStyle.Render(activeBarGlyph() + "  ")
 		prefix := bar + errorLabelStyle.Render("Error: ")
 		indent := bar
+		if arabicReshapeEnabled() && needsArabicDisplay(body) {
+			return wrapIndentedArabic(prefix, indent, body, errorTextStyle, true, width)
+		}
 		return wrapIndented(prefix, indent, errorTextStyle.Render(body), width)
 
 	case "local":
@@ -1522,16 +1582,25 @@ func renderMessageCard(msg Message, width int, isLastTool bool, expanded bool) s
 		bar := localBarStyle.Render(activeBarGlyph() + "  ")
 		lines := strings.Split(body, "\n")
 		var b strings.Builder
+		reshape := arabicReshapeEnabled()
 		for i, l := range lines {
 			if i > 0 {
 				b.WriteString("\n")
 			}
-			b.WriteString(wrapIndented(bar, bar, localTextStyle.Render(l), width))
+			if reshape && needsArabicDisplay(l) {
+				b.WriteString(wrapIndentedArabic(bar, bar, l, localTextStyle, true, width))
+			} else {
+				b.WriteString(wrapIndented(bar, bar, localTextStyle.Render(l), width))
+			}
 		}
 		return b.String()
 
 	default:
-		return sanitizeForDisplay(msg.Content)
+		body := sanitizeForDisplay(msg.Content)
+		if arabicReshapeEnabled() && needsArabicDisplay(body) {
+			return strings.Join(renderArabicStyledText(body, lipgloss.Style{}, false, width), "\n")
+		}
+		return body
 	}
 }
 
