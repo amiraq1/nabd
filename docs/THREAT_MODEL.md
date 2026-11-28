@@ -10,7 +10,7 @@
 
 - وكيل `cmd/agent` وأدواته في `internal/tools`.
 - خادم `cmd/mcp-server` (للقراءة فقط).
-- التخزين المحلي: `.nabd/shadow` و`.nabd/audit.log` و`.nabd/memory/` (`entries.jsonl` و`memory.lock`).
+- التخزين المحلي: `.nabd/shadow` و`.nabd/audit.log` (مع أرشيفاته `.nabd/audit.<gen>.<first>-<last>.log` وحالته `.nabd/audit.state.json`) و`.nabd/memory/` (`entries.jsonl` و`memory.lock`).
 - عميل LLM في `internal/llm` وبيئة التشغيل.
 - حدود العزل الاختيارية في `internal/sandbox` ومساعديها `cmd/nabd-limit` و`cmd/nabd-sandbox-probe` و`cmd/mcp-guard`.
 
@@ -93,9 +93,9 @@
 
 `requested`/`approved` fail-closed قبل التنفيذ؛ تعذّر الكتابة يمنع التعديل/التنفيذ. القراءة تعمل بدون تدقيق. كل حدث يحمل بصمات (SHA-256) ووسائط نصية مُطهّرة، وسلسلة `prev_hash`/`hash`.
 
-**تسلسل الكتابة**: كل إضافة تأخذ قفلاً استشارياً على `.nabd/audit.lock` (flock على Unix، `LockFileEx` على Windows) بمهلة 10 ثوانٍ ثم تفشل مغلقاً. تحت القفل تُعاد قراءة حجم السجل، ويُرفض التقلّص، ويُتحقق من هوية الملف (dev/inode أو volume/file index) ومن بصمة آخر سطر؛ أي سجلات أضافتها عملية أخرى تُتحقق وتُضاف إلى السلسلة قبل الحدث الجديد. تُزامَن بيانات الحدث (`fsync`) قبل إعلان النجاح، ويُزامَن دليل `.nabd` عند إنشاء السجل على Unix.
+**تسلسل الكتابة والتدوير**: كل إضافة وتدوير وتنظيف تأخذ قفلاً استشارياً على `.nabd/audit.lock` (flock على Unix، `LockFileEx` على Windows) بمهلة 10 ثوانٍ ثم تفشل مغلقاً. تحت القفل تُعاد قراءة حجم السجل، ويُرفض التقلّص، ويُتحقق من هوية الملف (dev/inode أو volume/file index) ومن بصمة آخر سطر؛ أي سجلات أضافتها عملية أخرى تُتحقق وتُضاف إلى السلسلة قبل الحدث الجديد. إذا كان الملف النشط غير فارغ وتجاوز مع الحدث الجديد عتبة `2 MiB` (`2 << 20`)، يُفحص الملف النشط كاملاً ثم يُدوَّر عبر حالة انتقالية موقّعة/ممهورة (`pending_archive` في `.nabd/audit.state.json`) ونقل لا يستبدل أرشيفاً قائماً (`RENAME_NOREPLACE` على Linux حيث يدعم نظام الملفات ذلك مع تراجع فحص `Lstat` تحت القفل، و`Lstat+Rename` على المنصات الأخرى) إلى `.nabd/audit.<gen>.<first>-<last>.log` مع متابعة أرقام التسلسل `seq` و`prev_hash` في ملف `.nabd/audit.log` جديد. عند تجاوز `5` أرشيفات تُسجَّل `pruned_through_seq`/`pruned_through_hash` و`pending_prune` في `.nabd/audit.state.json` قبل حذف الأرشيف الأقدم، وتستأنف المحاولة التالية أي انقطاع دون حذف صامت لأي أرشيف تالف أو إسقاط حدث مكتوب. تُزامَن بيانات الحدث (`fsync`) قبل إعلان النجاح، ويُزامَن دليل `.nabd` عند الإنشاء وإعادة التسمية والحذف على Unix.
 
-**حدود الكشف**: السلسلة تكشف التعديل أو الحذف أو إعادة الترتيب في وسط السجل فقط إذا كانت المرساة `NABD_AUDIT_ANCHOR` محفوظة خارج متناول الخصم. **اقتطاع ذيل السجل لا يكشفه السجل نفسه**: بدون مرساة خارجية تحفظ آخر `hash` معروف، لا يمكن التمييز بين «السجل ينتهي هنا» و«حُذف ذيله». القفل يمنع فقط الكتابة المتعاونة التي تحترمه، لا كاتباً يملك الملف. **تعديل بادئة بنفس الحجم** مع إعادة `mtime` لا يغيّر حجم السجل ولا الذيل، فلا يكشفه مسار الإضافة المتزايد؛ يكشفه `Open`/`Verify` الكامل أو مرساة خارجية. لا يوجد تدوير أو توقيع خارجي بعد.
+**تعدد العمليات وحدود الكشف والاحتفاظ**: عملية فتحت السجل قبل التدوير تتحقق تحت القفل من انتقال الجيل وهوية الأرشيف وبصمة ذيله وتعيد المزامنة إلى الملف النشط الجديد دون الكتابة في الأرشيف القديم. إذا حُذف الأرشيف اللازم لإثبات انتقال مقبض بطيء (تجاوز > 5 دورات)، يرفض المقبض مغلقاً حتى إعادة الفتح بـ`audit.Open` (مقايضة توافر لحماية السلامة). `Open` و`Verify` يفحصان `.nabd/audit.state.json` وجميع الأرشيفات المحتفظ بها والملف النشط بالكامل (حتى ~12 MiB). السلسلة تكشف التعديل أو الحذف الداخلي أو إعادة الترتيب في السجلات المحتفظ بها فقط إذا كانت `NABD_AUDIT_ANCHOR` محفوظة خارج متناول الخصم؛ **حذف الأرشيفات الأقدم دائم** ويفقد القدرة على إعادة التحقق من `000...000` لما قبل `pruned_through_seq`. كما أن `.nabd/audit.state.json` في نفس المجلد ليس مرجعاً خارجياً مستقلاً: بدون checkpoint خارجي لا يُكشف **اقتطاع ذيل الملف النشط** أو حذف `.nabd/audit*` كلياً أو إرجاع المجلد كله إلى لقطة قديمة موقّعة بين تشغيلين منفصلين. القفل يمنع فقط الكتابة المتعاونة التي تحترمه، لا كاتباً يملك الملف؛ وإذا ملك الخصم `.nabd/` و`NABD_AUDIT_ANCHOR` معاً فيمكنه إعادة توقيع السلسلة والحالة. **تعديل بادئة بنفس الحجم** مع إعادة `mtime` لا يغيّر حجم السجل النشط ولا الذيل، فلا يكشفه مسار الإضافة المتزايد؛ يكشفه `Open`/`Verify` الكامل أو المسح الكامل قبل التدوير. لا يوجد توقيع خارجي بعد.
 
 ### 5.6 تخزين shadow
 
@@ -166,7 +166,7 @@ Profile المُنفَّذ على Linux:
 | `go_verify`/`mcp_call` | متاحتان فقط بعد إثبات ناجح | معطّلتان دائماً | معطّلتان دائماً |
 | فتح الملفات بلا اتباع روابط | `O_NOFOLLOW` لكل مكوّن | غير مطبق | مطبق |
 | قتل شجرة العمليات | process group | `taskkill /T` أفضل جهد | process group |
-| مزامنة دليل shadow/audit | `fsync` إلزامي وfail-closed | غير مدعومة؛ يُستكمل التشغيل مع تحذير `/status` وقيد موثّق | `fsync` إلزامي |
+| مزامنة دليل shadow/audit | `fsync` إلزامي وfail-closed | غير مدعومة؛ في shadow يُستكمل التشغيل مع تحذير `/status` وقيد موثّق، وفي audit التدوير/الإنشاء لا يُضمن صمود إعادة التسمية عند انقطاع الطاقة | `fsync` إلزامي؛ `Renameat2(RENAME_NOREPLACE)` حيث يُدعم مع تراجع `Lstat+Rename` تحت القفل |
 | اختبار التشغيل | CI على `amd64` و`arm64` (يجب أن يفشل عند التخطي) | لم يُثبت؛ حزمة `internal/safefs` و`internal/tools` تفشل مسبقاً في اختباراتها | غير مثبت |
 
 ## 8. سيناريوهات واختبارات
@@ -188,7 +188,8 @@ Profile المُنفَّذ على Linux:
 - عزل الشبكة/الملفات/الحدود → `TestLinuxSandboxProof`, `TestLinuxSandboxOptInPath`.
 - فشل التنظيف والاستئناف → `TestCleanupKeepsMetadataWhenBackupRemovalFails`, `TestCleanupRepairsMetadataWithoutBackup`, `TestLatestSkipsUnusableNewestEntry`, `TestCleanupSweepsOrphanedBackupAndTempFiles`, `TestCleanupFailureIsReportedAndCleared`.
 - ترتيب متانة النسخ وفشل المزامنة → `TestBackupSyncsDataThenMetadata`, `TestBackupFailsClosedWhenRequiredSyncFails`, `TestCleanupReportsDirectorySyncFailureAndRecovers`.
-- تزامن سجل التدقيق بين عمليتين → `TestConcurrentProcessesShareOneChain` (عمليتان عبر `os/exec` في وضعي sha256 وHMAC)، ورفض الاقتطاع/الاستبدال/السطر الناقص → `TestWriteRefusesTruncationReplacementAndPartialTail`، وقفل/روابط/ـFIFO → `TestAuditLockRejectsSymlinksAndNonRegularFiles`, `TestAuditLockRejectsFIFO`.
+- تزامن سجل التدقيق وتدويره → `TestConcurrentProcessesShareOneChain` و`TestConcurrentProcessesRotateAcrossThreshold` (عمليتان عبر `os/exec` في وضعي sha256 وHMAC)، وانتقال العمليات البطيئة والرفض بعد الحذف → `TestStaleProcessAcrossRotationsResyncsOrFailsClosed`، وحدود التدوير والاحتفاظ وتوافق v0 والتلاعب/التصادم وحقن الفشل والتعافي → `TestRotationDefaultsAndExactThresholdBoundary`، `TestMultiRotationAndRetentionSHAAndHMAC`، `TestLegacyUnrotatedLogCompatibilityAndRotation`، `TestRotationTamperCollisionAndMissingArtifactDetection`، `TestRotationCrashRecoveryAndFailureInjection`، `TestRotationRejectsSymlinksAndFIFOsOnUnix`، ورفض الاقتطاع/الاستبدال/السطر الناقص → `TestWriteRefusesTruncationReplacementAndPartialTail`، وقفل/روابط/ـFIFO → `TestAuditLockRejectsSymlinksAndNonRegularFiles`، `TestAuditLockRejectsFIFO`.
+- اختبارات Fuzz للمسارات وتحرير الملفات (`testing.F`، بذور وفحص عقود فعلية) → `FuzzResolveSafePath` و`TestResolveSafePathVsOpenTimeContainment` و`FuzzApplyEdit` في `internal/tools/fuzz_test.go`.
 - هوية البحث والموافقة اليدوية → `TestCanonicalWebSearchIdentityIsStableAndFieldBound`, `TestWebToolsRequireManualApprovalInEveryMode`, `TestWebSearchApprovalTokenIsBoundToEveryField`, `TestWebSearchApprovalPreviewShowsCompleteCanonicalRequest`, `TestWebSearchQueryRejectsInvisibleAndControlCharacters`, `TestWebSearchLongUnicodeQueryIsShownFullyWithoutClipping`.
 - ثبات بادئة الطلب → `TestOpenAIToolsPrefixIsDeterministic`, `TestOpenAIRequestPrefixIsDeterministicAndAppendOnly`, `TestGeminiRequestPrefixIsDeterministicAndAppendOnly`.
 - قراءة usage والكاش وعرضه → `TestOpenAIUsageCacheFieldParsing`, `TestGeminiUsageCacheFieldParsing`, `TestCacheStatsUsesSumsNotAverageOfRatios`, `TestCacheStatsCoverageInvalidAndNoData`, `TestLateLLMResponseDoesNotPolluteCacheStats`, `TestCacheStatsResetOnClear`, `TestStatusShowsCacheWithoutConversationText`.
@@ -200,7 +201,7 @@ Profile المُنفَّذ على Linux:
 ## 9. المخاطر المتبقية
 
 - **P1**: إثبات سلوك profile الكتابة ومسارات الحساسة في CI مع فشل صريح عند التخطي؛ وتشغيل الاختبارات على Termux فعلياً.
-- **P2**: تدوير سجل التدقيق وتوقيع خارجي؛ ومرساة تحفظ آخر hash لكشف اقتطاع الذيل وكشف إعادة كتابة البادئة بنفس الحجم دون الاعتماد على `mtime`.
+- **P2**: توقيع خارجي أو checkpoint خارج `.nabd/` لكشف اقتطاع ذيل السجل النشط أو حذف المجموعة أو إرجاع `.nabd/` كله إلى لقطة موقّعة قديمة عبر التشغيلات، وكشف إعادة كتابة البادئة بنفس الحجم دون الاعتماد على `mtime`.
 - **P2**: تنقيح الأسرار بالمحتوى بدل الاسم.
 - **P3**: Job Objects على Windows بدل `taskkill`، و`fexecve` لإغلاق نافذة استبدال الملف.
 
