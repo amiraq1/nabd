@@ -306,7 +306,11 @@ func renderWelcomeScreen(m *uiModel, width, height int) string {
 	if width <= 0 {
 		width = 1
 	}
+	lines := welcomeScreenLines(m, width, height, false)
+	return centerWelcomeLines(lines, width, height)
+}
 
+func welcomeScreenLines(m *uiModel, width, height int, compactInline bool) []string {
 	ascii := isASCIIMode()
 	sep := " · "
 	wideSep := "  ·  "
@@ -329,7 +333,7 @@ func renderWelcomeScreen(m *uiModel, width, height int) string {
 				styled := renderWelcomeSpan(welcomeNabdStyle, row[0]) + "  " + renderWelcomeSpan(welcomeCodeStyle, row[1])
 				lines = append(lines, styled)
 			}
-			withSpacers := height >= len(logoRows)+5
+			withSpacers := !compactInline && height >= len(logoRows)+5
 			if withSpacers {
 				lines = append(lines, "")
 			}
@@ -345,7 +349,7 @@ func renderWelcomeScreen(m *uiModel, width, height int) string {
 				wideHint = "Type / for commands · /status · /auto · /help"
 			}
 			lines = append(lines, renderWelcomeSpan(welcomeHintStyle, truncateWelcomeEnd(wideHint, metaCap)))
-			return centerWelcomeLines(lines, width, height)
+			return lines
 		}
 	}
 
@@ -371,29 +375,29 @@ func renderWelcomeScreen(m *uiModel, width, height int) string {
 		full := brand + sep + sbLabel
 		if lipgloss.Width(full) <= width {
 			line := renderWelcomeSpan(welcomeNabdStyle, brand) + renderWelcomeSpan(welcomeMetaStyle, sep) + renderWelcomeSandbox(m, sbLabel)
-			return centerWelcomeLines([]string{line}, width, height)
+			return []string{line}
 		}
 		sbLine := renderWelcomeSandbox(m, truncateWelcomeEnd(welcomeSandboxLabel(m, lipgloss.Width(welcomeSandboxLabel(m, false)) > width), width))
-		return centerWelcomeLines([]string{sbLine}, width, height)
+		return []string{sbLine}
 	}
 
 	titleLine := welcomeCompactTitle(maxLineW)
 	sbRendered := renderWelcomeSandbox(m, sbLabel)
 
 	if height == 2 {
-		return centerWelcomeLines([]string{titleLine, sbRendered}, width, height)
+		return []string{titleLine, sbRendered}
 	}
 
 	userLine := welcomeCompactUserLine(m, maxLineW, sep)
 	if height == 3 {
 		// Hide pulse & hints BEFORE logo.
-		return centerWelcomeLines([]string{titleLine, userLine, sbRendered}, width, height)
+		return []string{titleLine, userLine, sbRendered}
 	}
 
 	pulseLine := welcomePulseLine(false, ascii, maxLineW)
 	if height == 4 {
 		// Hide hint BEFORE pulse & logo.
-		return centerWelcomeLines([]string{titleLine, pulseLine, userLine, sbRendered}, width, height)
+		return []string{titleLine, pulseLine, userLine, sbRendered}
 	}
 
 	hintText := "Type / · /status · /auto · /help"
@@ -402,14 +406,12 @@ func renderWelcomeScreen(m *uiModel, width, height int) string {
 	}
 	hintLine := renderWelcomeSpan(welcomeHintStyle, truncateWelcomeEnd(hintText, maxLineW))
 
-	if height >= 7 {
-		lines := []string{titleLine, pulseLine, "", userLine, sbRendered, hintLine}
-		return centerWelcomeLines(lines, width, height)
+	if !compactInline && height >= 7 {
+		return []string{titleLine, pulseLine, "", userLine, sbRendered, hintLine}
 	}
 
-	// height == 5 or 6
-	lines := []string{titleLine, pulseLine, userLine, sbRendered, hintLine}
-	return centerWelcomeLines(lines, width, height)
+	// height == 5 or 6 (or compactInline)
+	return []string{titleLine, pulseLine, userLine, sbRendered, hintLine}
 }
 
 // welcomePlainWidth returns the visible cell width even for valid UTF-8 strings.

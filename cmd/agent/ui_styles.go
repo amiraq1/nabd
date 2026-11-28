@@ -142,6 +142,31 @@ func activeInlineSep() string {
 	return glyphDotSep
 }
 
+func activeDividerGlyph() string {
+	if isASCIIMode() {
+		return glyphDividerASCII
+	}
+	return glyphDivider
+}
+
+var asciiBoxBorder = lipgloss.Border{
+	Top:         "-",
+	Bottom:      "-",
+	Left:        "|",
+	Right:       "|",
+	TopLeft:     "+",
+	TopRight:    "+",
+	BottomLeft:  "+",
+	BottomRight: "+",
+}
+
+func activeBoxStyle(base lipgloss.Style) lipgloss.Style {
+	if isASCIIMode() {
+		return base.Border(asciiBoxBorder)
+	}
+	return base
+}
+
 func init() {
 	if isASCIIMode() {
 		symIdentity = glyphIdentityASCII

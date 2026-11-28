@@ -1134,6 +1134,8 @@ func TestMouseTrackingEnvOption(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Isolate from Termux auto-inline detection so Alt-Screen mouse options are verified everywhere.
+			t.Setenv(inlineModeEnv, "0")
 			if tc.setEnv {
 				t.Setenv(disableMouseEnv, tc.val)
 			} else {

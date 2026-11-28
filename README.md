@@ -45,7 +45,12 @@ nabdcoder
 
 ## الإعداد
 
-كل الإعداد من البيئة، بلا flags على سطر الأوامر:
+يُدار معظم الإعداد عبر متغيرات البيئة (مع دعم أعلام العرض `--inline` و`--alt-screen` / `--no-inline`، بالإضافة إلى `setup` و`--version`):
+
+- `NABD_INLINE` — تفعيل الوضع المضمّن (`Inline Mode`) الذي يعمل داخل مخزن التمرير الأساسي للطرفية دون `Alt-Screen` ودون تتبّع الماوس (ليسمح بالتمرير اللمسي الأصلي وفتح لوحة المفاتيح والنسخ بالضغط المطوّل في Termux):
+  - على **Termux** (`TERMUX_VERSION != ""` أو وجود `com.termux` في `PREFIX`): مفعّل **تلقائياً**؛ للتعطيل والعودة إلى الشاشة الكاملة اضبط `NABD_INLINE=0` أو مرّر `--alt-screen` / `--no-inline`.
+  - على **بقية الأنظمة** (Linux desktop / Windows / macOS): الوضع الافتراضي هو الشاشة الكاملة؛ لتفعيل الوضع المضمّن اضبط `NABD_INLINE=1` أو مرّر `--inline`.
+- `NABD_NO_MOUSE=1` — تعطيل تتبّع الماوس في وضع الشاشة الكاملة (`Alt-Screen`).
 
 - `NABD_PROVIDER` — مزود النموذج (`openai` أو `gemini`؛ الافتراضي `openai` غير حساس لحالة الأحرف).
 - `NABD_BASE_URL` — رابط المزوّد الأساسي (افتراضي `http://127.0.0.1:8080/v1` لـ OpenAI، و`https://generativelanguage.googleapis.com/v1beta` لـ Gemini)؛ يُقبل عبر HTTPS أو HTTP على localhost وعناوين loopback فقط.
