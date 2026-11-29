@@ -289,10 +289,6 @@ func (m *uiModel) resolveMemoryDeleteConfirm(key string) {
 	})
 }
 
-func formatMemoryListDisplay(entries []memory.Entry, total int, width int) string {
-	return formatMemoryListDisplayLang(entries, total, width, langEN)
-}
-
 func formatMemoryListDisplayLang(entries []memory.Entry, total int, width int, lang uiLang) string {
 	if len(entries) == 0 {
 		return tr(lang, msgMemListEmpty)
@@ -325,10 +321,6 @@ func formatMemoryListDisplayLang(entries []memory.Entry, total int, width int, l
 	}
 	b.WriteString("\n" + tr(lang, msgMemListCommands))
 	return b.String()
-}
-
-func formatMemorySearchDisplay(resp memory.SearchResponse, width int) string {
-	return formatMemorySearchDisplayLang(resp, width, langEN)
 }
 
 func formatMemorySearchDisplayLang(resp memory.SearchResponse, width int, lang uiLang) string {

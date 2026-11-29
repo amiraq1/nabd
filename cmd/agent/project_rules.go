@@ -424,10 +424,6 @@ func expandProjectCommand(cmd projectCommand, rawArgs string) (string, error) {
 	return header + body, nil
 }
 
-func formatProjectRulesStatus(snap projectContextSnapshot) string {
-	return formatProjectRulesStatusLang(snap, langEN)
-}
-
 func formatProjectRulesStatusLang(snap projectContextSnapshot, lang uiLang) string {
 	if snap.ConfigError != "" {
 		return trf(lang, msgProjDisabledConfig, snap.ConfigError)
@@ -442,10 +438,6 @@ func formatProjectRulesStatusLang(snap projectContextSnapshot, lang uiLang) stri
 		return trf(lang, msgProjRulesBytes, snap.RulesFile, snap.RulesSize)
 	}
 	return tr(lang, msgProjNone)
-}
-
-func formatProjectCommandsStatus(snap projectContextSnapshot) string {
-	return formatProjectCommandsStatusLang(snap, langEN)
 }
 
 func formatProjectCommandsStatusLang(snap projectContextSnapshot, lang uiLang) string {

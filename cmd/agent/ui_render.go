@@ -236,12 +236,8 @@ func truncateEndWithEllipsis(s string, maxLen int) string {
 	return string(runes) + ell
 }
 
-// formatTurnDuration formats a completed turn's elapsed duration for local
+// formatTurnDurationLang formats a completed turn's elapsed duration for local
 // display. Sub-second turns return "" so they stay hidden.
-func formatTurnDuration(d time.Duration) string {
-	return formatTurnDurationLang(d, langEN)
-}
-
 func formatTurnDurationLang(d time.Duration, lang uiLang) string {
 	if d < time.Second {
 		return ""

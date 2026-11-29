@@ -1579,12 +1579,8 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	return *m, nil
 }
 
-// autoApproveAllWarning is the single ALL-mode warning shared by the startup
+// autoApproveAllWarningLang is the single ALL-mode warning shared by the startup
 // path and the interactive confirmation, so the two cannot drift apart.
-func autoApproveAllWarning(mode AutoApproveMode) string {
-	return autoApproveAllWarningLang(mode, langEN)
-}
-
 func autoApproveAllWarningLang(mode AutoApproveMode, lang uiLang) string {
 	return trf(lang, msgAutoAllSetWarning, mode)
 }

@@ -678,10 +678,6 @@ func buildProjectSkillMessage(skill loadedProjectSkill, cleanArgs string) Messag
 	}
 }
 
-func formatProjectSkillsStatus(snap projectContextSnapshot) string {
-	return formatProjectSkillsStatusLang(snap, langEN)
-}
-
 func formatProjectSkillsStatusLang(snap projectContextSnapshot, lang uiLang) string {
 	if snap.ConfigError != "" {
 		return trf(lang, msgProjDisabledConfig, snap.ConfigError)
@@ -711,10 +707,6 @@ func formatProjectSkillsStatusLang(snap projectContextSnapshot, lang uiLang) str
 		}
 	}
 	return strings.Join(parts, ", ")
-}
-
-func formatProjectSkillsList(snap projectContextSnapshot, width int) string {
-	return formatProjectSkillsListLang(snap, width, langEN)
 }
 
 func formatProjectSkillsListLang(snap projectContextSnapshot, width int, lang uiLang) string {

@@ -50,12 +50,6 @@ const (
 	glyphDotSepASCII   = " | "
 )
 
-var (
-	symIdentity = glyphIdentity
-	symPrompt   = glyphPrompt
-	symDivider  = glyphDivider
-)
-
 func isASCIIMode() bool {
 	return os.Getenv("TERM") == "dumb" || os.Getenv("NABD_ASCII") == "1"
 }
@@ -165,14 +159,6 @@ func activeBoxStyle(base lipgloss.Style) lipgloss.Style {
 		return base.Border(asciiBoxBorder)
 	}
 	return base
-}
-
-func init() {
-	if isASCIIMode() {
-		symIdentity = glyphIdentityASCII
-		symPrompt = glyphPromptASCII
-		symDivider = glyphDividerASCII
-	}
 }
 
 // Lipgloss styles for quiet minimal agent UI.
