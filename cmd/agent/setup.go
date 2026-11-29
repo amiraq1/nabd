@@ -59,11 +59,8 @@ func validateConfigDirNotInWorkspace(configDir string, workspaceDir string) erro
 	}
 
 	// Reject paths containing a .git component
-	parts := strings.Split(absConfig, string(filepath.Separator))
-	for _, part := range parts {
-		if part == ".git" {
-			return fmt.Errorf("insecure config location: config directory cannot reside inside a .git folder: %s", configDir)
-		}
+	if hasDotGitComponent(absConfig) {
+		return fmt.Errorf("insecure config location: config directory cannot reside inside a .git folder: %s", configDir)
 	}
 
 	if workspaceDir == "" {
@@ -75,11 +72,19 @@ func validateConfigDirNotInWorkspace(configDir string, workspaceDir string) erro
 		return fmt.Errorf("resolving workspace directory: %w", err)
 	}
 
-	if realConfig, err := filepath.EvalSymlinks(absConfig); err == nil {
-		absConfig = realConfig
-	}
-	if realWorkspace, err := filepath.EvalSymlinks(absWorkspace); err == nil {
-		absWorkspace = realWorkspace
+	// Put both sides in the same form before comparing. EvalSymlinks fails on a
+	// config directory that does not exist yet, which is the common case (this
+	// check runs before the directory is created), so the config path used to
+	// stay raw while the workspace was resolved. On Windows that made a short
+	// 8.3 (%TEMP% as C:\Users\RUNNER~1\...) or symlinked workspace compare
+	// unequal to its own child, and the containment check silently passed.
+	absConfig = canonicalContainmentPath(absConfig)
+	absWorkspace = canonicalContainmentPath(absWorkspace)
+
+	// A symlinked config path can point into a .git directory that the raw path
+	// does not mention, so apply the .git rule to the canonical form too.
+	if hasDotGitComponent(absConfig) {
+		return fmt.Errorf("insecure config location: config directory cannot reside inside a .git folder: %s", configDir)
 	}
 
 	c1 := absConfig
@@ -99,6 +104,40 @@ func validateConfigDirNotInWorkspace(configDir string, workspaceDir string) erro
 	}
 
 	return nil
+}
+
+// hasDotGitComponent reports whether p has a .git path component.
+func hasDotGitComponent(p string) bool {
+	for _, part := range strings.Split(p, string(filepath.Separator)) {
+		if part == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalContainmentPath resolves symlinks and Windows 8.3 short-name
+// components in p. Containment checks run before the config directory exists,
+// so when p itself cannot be resolved the longest existing ancestor is resolved
+// and the missing tail is re-appended unchanged. Both sides of a containment
+// comparison therefore always come back in the same canonical form.
+func canonicalContainmentPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	tail := ""
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = filepath.Join(filepath.Base(cur), tail)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(resolved, tail)
+		}
+	}
 }
 
 // readSavedKey reads and validates an API key file with component-wise O_NOFOLLOW,
