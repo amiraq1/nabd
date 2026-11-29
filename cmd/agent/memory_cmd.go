@@ -90,7 +90,7 @@ func (m uiModel) handleRememberCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if m.busy || m.awaitingApproval || m.pendingDisclosure != nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Cannot save memory while an operation or approval is in progress.",
+			Content: m.t(msgMemBusySave),
 		})
 		m.refresh()
 		return m, nil
@@ -98,7 +98,7 @@ func (m uiModel) handleRememberCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if m.registry == nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Memory error: tool registry is unavailable.",
+			Content: m.t(msgMemNoRegistry),
 		})
 		m.refresh()
 		return m, nil
@@ -107,9 +107,9 @@ func (m uiModel) handleRememberCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	input, err := parseRememberCommandArgs(rawArgs)
 	if err != nil {
 		if errors.Is(err, errRememberUsage) {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Usage: " + rememberSyntax})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemRememberUsage, rememberSyntax)})
 		} else {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory rejected: " + sanitizeSingleLineDisplay(err.Error())})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemRejected, sanitizeSingleLineDisplay(err.Error()))})
 		}
 		m.refresh()
 		return m, nil
@@ -119,26 +119,26 @@ func (m uiModel) handleRememberCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if err != nil {
 		if entry.ID != "" {
 			// Primary write succeeded, but directory sync or post-write audit raised a warning.
-			m.status = fmt.Sprintf("Saved memory %s (with warning)", entry.ID)
+			m.status = m.tf(msgStatusSavedMemoryWarn, entry.ID)
 			m.messages = append(m.messages, Message{
 				Role:    "local",
-				Content: fmt.Sprintf("Saved memory %s [%s]; warning: %s", entry.ID, entry.Kind, sanitizeSingleLineDisplay(err.Error())),
+				Content: m.tf(msgMemSavedWithWarn, entry.ID, entry.Kind, sanitizeSingleLineDisplay(err.Error())),
 			})
 		} else {
-			m.status = "Memory save rejected"
+			m.status = m.t(msgStatusMemorySaveRejected)
 			m.messages = append(m.messages, Message{
 				Role:    "local",
-				Content: "Memory save failed: " + sanitizeSingleLineDisplay(err.Error()),
+				Content: m.tf(msgMemSaveFailed, sanitizeSingleLineDisplay(err.Error())),
 			})
 		}
 		m.refresh()
 		return m, nil
 	}
 
-	m.status = fmt.Sprintf("Saved memory %s", entry.ID)
-	msg := fmt.Sprintf("Saved memory %s [%s]", entry.ID, entry.Kind)
+	m.status = m.tf(msgStatusSavedMemory, entry.ID)
+	msg := m.tf(msgMemSaved, entry.ID, entry.Kind)
 	if !m.registry.MemoryDirectorySyncSupported() {
-		msg += " (note: directory fsync is unsupported on this platform; see docs/THREAT_MODEL.md)"
+		msg += m.t(msgMemFsyncNote)
 	}
 	m.messages = append(m.messages, Message{
 		Role:    "local",
@@ -153,7 +153,7 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if m.busy || m.awaitingApproval || m.pendingDisclosure != nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Cannot access memory while an operation or approval is in progress.",
+			Content: m.t(msgMemBusyAccess),
 		})
 		m.refresh()
 		return m, nil
@@ -161,7 +161,7 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if m.registry == nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Memory error: tool registry is unavailable.",
+			Content: m.t(msgMemNoRegistry),
 		})
 		m.refresh()
 		return m, nil
@@ -172,9 +172,9 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	if trimmed == "" {
 		entries, total, err := m.registry.ListMemories(ctx, 10)
 		if err != nil {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory error: " + sanitizeSingleLineDisplay(err.Error())})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemError, sanitizeSingleLineDisplay(err.Error()))})
 		} else {
-			m.messages = append(m.messages, Message{Role: "local", Content: formatMemoryListDisplay(entries, total, m.viewport.Width)})
+			m.messages = append(m.messages, Message{Role: "local", Content: formatMemoryListDisplayLang(entries, total, m.viewport.Width, m.activeLang())})
 		}
 		m.refresh()
 		return m, nil
@@ -190,33 +190,33 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	switch strings.ToLower(sub) {
 	case "search":
 		if subArgs == "" {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Usage: /memory search <query>"})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgMemSearchUsage)})
 			m.refresh()
 			return m, nil
 		}
 		resp, err := m.registry.SearchMemories(ctx, subArgs, "", 5)
 		if err != nil {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory search failed: " + sanitizeSingleLineDisplay(err.Error())})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemSearchFailed, sanitizeSingleLineDisplay(err.Error()))})
 		} else {
-			m.messages = append(m.messages, Message{Role: "local", Content: formatMemorySearchDisplay(resp, m.viewport.Width)})
+			m.messages = append(m.messages, Message{Role: "local", Content: formatMemorySearchDisplayLang(resp, m.viewport.Width, m.activeLang())})
 		}
 		m.refresh()
 		return m, nil
 
 	case "delete":
 		if subArgs == "" || strings.ContainsAny(subArgs, " \t\r\n") {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Usage: /memory delete <id>"})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgMemDeleteUsage)})
 			m.refresh()
 			return m, nil
 		}
 		if err := memory.ValidateID(subArgs); err != nil {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory delete error: " + sanitizeSingleLineDisplay(err.Error())})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemDeleteError, sanitizeSingleLineDisplay(err.Error()))})
 			m.refresh()
 			return m, nil
 		}
 		entry, err := m.registry.GetMemory(ctx, subArgs)
 		if err != nil {
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory delete error: " + sanitizeSingleLineDisplay(err.Error())})
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemDeleteError, sanitizeSingleLineDisplay(err.Error()))})
 			m.refresh()
 			return m, nil
 		}
@@ -226,10 +226,10 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 			Kind:  string(entry.Kind),
 			Title: safeTitle,
 		}
-		m.status = "Confirm memory delete [y/N]"
+		m.status = m.t(msgStatusConfirmMemoryDelete)
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Delete memory %s [%s]: %s?\nPress y to delete; Esc, Enter or any other key cancels.", entry.ID, entry.Kind, safeTitle),
+			Content: m.tf(msgMemDeleteConfirm, entry.ID, entry.Kind, safeTitle),
 		})
 		m.refresh()
 		return m, nil
@@ -237,7 +237,7 @@ func (m uiModel) handleMemoryCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	default:
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Usage: /memory | /memory search <query> | /memory delete <id>",
+			Content: m.t(msgMemUsage),
 		})
 		m.refresh()
 		return m, nil
@@ -252,28 +252,28 @@ func (m *uiModel) resolveMemoryDeleteConfirm(key string) {
 	}
 	if key == "y" || key == "yes" {
 		if m.registry == nil {
-			m.status = "Memory error"
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory delete failed: registry unavailable."})
+			m.status = m.t(msgStatusMemoryError)
+			m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgMemDeleteNoReg)})
 			return
 		}
 		removed, err := m.registry.DeleteMemory(m.commandContext(), pending.ID)
 		if err != nil {
 			if removed.ID != "" {
-				m.status = fmt.Sprintf("Deleted %s (with warning)", removed.ID)
+				m.status = m.tf(msgStatusDeletedMemoryWarn, removed.ID)
 				m.messages = append(m.messages, Message{
 					Role:    "local",
-					Content: fmt.Sprintf("Deleted memory %s [%s]; warning: %s", removed.ID, removed.Kind, sanitizeSingleLineDisplay(err.Error())),
+					Content: m.tf(msgMemDeletedWithWarn, removed.ID, removed.Kind, sanitizeSingleLineDisplay(err.Error())),
 				})
 				return
 			}
-			m.status = "Memory delete failed"
-			m.messages = append(m.messages, Message{Role: "local", Content: "Memory delete failed: " + sanitizeSingleLineDisplay(err.Error())})
+			m.status = m.t(msgStatusMemoryDeleteFailed)
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgMemDeleteFailed, sanitizeSingleLineDisplay(err.Error()))})
 			return
 		}
-		m.status = fmt.Sprintf("Deleted memory %s", removed.ID)
-		msg := fmt.Sprintf("Deleted memory %s [%s]", removed.ID, removed.Kind)
+		m.status = m.tf(msgStatusDeletedMemory, removed.ID)
+		msg := m.tf(msgMemDeleted, removed.ID, removed.Kind)
 		if !m.registry.MemoryDirectorySyncSupported() {
-			msg += " (note: directory fsync is unsupported on this platform; see docs/THREAT_MODEL.md)"
+			msg += m.t(msgMemFsyncNote)
 		}
 		m.messages = append(m.messages, Message{Role: "local", Content: msg})
 		return
@@ -282,20 +282,24 @@ func (m *uiModel) resolveMemoryDeleteConfirm(key string) {
 	if m.registry != nil {
 		_ = m.registry.RecordMemoryDeleteDenied(pending.ID)
 	}
-	m.status = "Memory delete cancelled"
+	m.status = m.t(msgStatusMemoryDeleteCancel)
 	m.messages = append(m.messages, Message{
 		Role:    "local",
-		Content: fmt.Sprintf("Memory delete cancelled for %s.", pending.ID),
+		Content: m.tf(msgMemDeleteCancelled, pending.ID),
 	})
 }
 
 func formatMemoryListDisplay(entries []memory.Entry, total int, width int) string {
+	return formatMemoryListDisplayLang(entries, total, width, langEN)
+}
+
+func formatMemoryListDisplayLang(entries []memory.Entry, total int, width int, lang uiLang) string {
 	if len(entries) == 0 {
-		return "No workspace memories saved yet. Use /remember [kind:] <text>."
+		return tr(lang, msgMemListEmpty)
 	}
 	avail := memoryLocalWidth(width)
 	var b strings.Builder
-	fmt.Fprintf(&b, "Workspace Memories (showing %d of %d):", len(entries), total)
+	b.WriteString(trf(lang, msgMemListHeader, len(entries), total))
 	for _, e := range entries {
 		title := sanitizeSingleLineDisplay(e.Title)
 		date := sanitizeSingleLineDisplay(e.CreatedAt)
@@ -314,25 +318,29 @@ func formatMemoryListDisplay(entries []memory.Entry, total int, width int) strin
 			b.WriteString("    " + truncateEndWithEllipsis(title, max(12, avail-4)))
 		}
 		if len(e.Tags) > 0 {
-			tagsLine := "    tags: " + sanitizeSingleLineDisplay(strings.Join(e.Tags, ", "))
+			tagsLine := trf(lang, msgMemListTags, sanitizeSingleLineDisplay(strings.Join(e.Tags, ", ")))
 			b.WriteByte('\n')
 			b.WriteString(truncateEndWithEllipsis(tagsLine, avail))
 		}
 	}
-	b.WriteString("\nCommands: /memory search <q> | /memory delete <id>")
+	b.WriteString("\n" + tr(lang, msgMemListCommands))
 	return b.String()
 }
 
 func formatMemorySearchDisplay(resp memory.SearchResponse, width int) string {
+	return formatMemorySearchDisplayLang(resp, width, langEN)
+}
+
+func formatMemorySearchDisplayLang(resp memory.SearchResponse, width int, lang uiLang) string {
 	if resp.Returned == 0 {
-		return "No matching workspace memories found."
+		return tr(lang, msgMemSearchEmpty)
 	}
 	avail := memoryLocalWidth(width)
 	var b strings.Builder
 	if resp.Truncated {
-		fmt.Fprintf(&b, "Memory Search (%d of %d matches, truncated):", resp.Returned, resp.TotalMatches)
+		b.WriteString(trf(lang, msgMemSearchHeaderTrunc, resp.Returned, resp.TotalMatches))
 	} else {
-		fmt.Fprintf(&b, "Memory Search (%d of %d matches):", resp.Returned, resp.TotalMatches)
+		b.WriteString(trf(lang, msgMemSearchHeader, resp.Returned, resp.TotalMatches))
 	}
 	for _, m := range resp.Results {
 		title := sanitizeSingleLineDisplay(m.Title)

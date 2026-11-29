@@ -308,6 +308,10 @@ func pruneSessionMessages(messages []Message, maxUnits int, isPending bool) []Me
 
 // formatMemoryStatus formats HeapAlloc and the active Go soft memory limit for /status.
 func formatMemoryStatus() string {
+	return formatMemoryStatusLang(langEN)
+}
+
+func formatMemoryStatusLang(lang uiLang) string {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	heapAllocMB := float64(ms.HeapAlloc) / (1024 * 1024)
@@ -317,7 +321,7 @@ func formatMemoryStatus() string {
 
 	var limitDesc string
 	if curLimit == math.MaxInt64 || curLimit <= 0 {
-		limitDesc = "unset"
+		limitDesc = tr(lang, msgMemLimitUnset)
 	} else {
 		limitDesc = formatBytes(curLimit)
 	}
@@ -328,10 +332,10 @@ func formatMemoryStatus() string {
 	} else if gomem := os.Getenv("GOMEMLIMIT"); gomem != "" {
 		sourceDesc = "GOMEMLIMIT"
 	} else {
-		sourceDesc = "default"
+		sourceDesc = tr(lang, msgMemSourceDefault)
 	}
 
-	return fmt.Sprintf("Memory: HeapAlloc: %.1f MiB | Go soft limit: %s (%s)", heapAllocMB, limitDesc, sourceDesc)
+	return trf(lang, msgMemStatusLine, heapAllocMB, limitDesc, sourceDesc)
 }
 
 func formatBytes(b int64) string {

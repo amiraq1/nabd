@@ -54,10 +54,15 @@ func (s *cacheStats) reset() {
 
 // statusLine is deliberately short so it fits a 36-column terminal.
 func (s cacheStats) statusLine() string {
+	return s.statusLineLang(langEN)
+}
+
+func (s cacheStats) statusLineLang(lang uiLang) string {
 	if s.comparable > 0 && s.prompt > 0 {
 		percent := float64(s.cached) * 100 / float64(s.prompt)
-		return fmt.Sprintf(
-			"Cache: %.0f%% %s/%s (%d/%d)",
+		return trf(
+			lang,
+			msgCacheRatio,
 			percent,
 			formatTokenCount(s.cached),
 			formatTokenCount(s.prompt),
@@ -66,12 +71,12 @@ func (s cacheStats) statusLine() string {
 		)
 	}
 	if s.invalid > 0 {
-		return fmt.Sprintf("Cache: n/a (%d invalid)", s.invalid)
+		return trf(lang, msgCacheNAInvalid, s.invalid)
 	}
 	if s.reported > 0 {
-		return fmt.Sprintf("Cache: n/a (0/%d)", s.reported)
+		return trf(lang, msgCacheNAReported, s.reported)
 	}
-	return "Cache: n/a"
+	return tr(lang, msgCacheNA)
 }
 
 // formatTokenCount renders provider token counts compactly without implying a

@@ -33,13 +33,15 @@ func renderHeader(m *uiModel, width int) string {
 		modelPill = "default-model"
 	}
 
-	sandboxText := "Sandbox: Off"
+	lang := m.activeLang()
+	sandboxLabel := tr(lang, msgWelcomeSandboxOff)
 	if m.sandboxProven {
-		sandboxText = "Sandbox: Proven"
+		sandboxLabel = tr(lang, msgWelcomeSandboxOn)
 	}
+	sandboxText := renderDisplayLine(sandboxLabel, lipgloss.Style{}, false, width, true)
 
 	ctxMetric := fmt.Sprintf("%.1fk/%dk", float64(tokens)/1000.0, budget/1000)
-	iterMetric := fmt.Sprintf("Iter %d/%d", m.iteration, m.maxIterations)
+	iterMetric := renderDisplayLine(trf(lang, msgHeaderIter, m.iteration, m.maxIterations), lipgloss.Style{}, false, width, true)
 
 	// Workspace path
 	ws := sanitizeSingleLineDisplay(m.workspace)
@@ -50,35 +52,36 @@ func renderHeader(m *uiModel, width int) string {
 	var autoBadge string
 	switch m.autoApprove {
 	case AutoApproveReadOnly:
-		autoBadge = headerAutoReadOnlyStyle.Render("Auto: ReadOnly")
+		autoBadge = renderDisplayLine(tr(lang, msgHeaderAutoReadOnly), headerAutoReadOnlyStyle, true, width, true)
 	case AutoApproveAll:
-		autoBadge = headerAutoAllStyle.Render("Auto: ALL")
+		autoBadge = renderDisplayLine(tr(lang, msgHeaderAutoAll), headerAutoAllStyle, true, width, true)
 	}
 
-	hairline := headerDividerStyle.Render(strings.Repeat(symDivider, width))
+	hairline := renderStyledSpan(headerDividerStyle, strings.Repeat(activeDividerGlyph(), width))
 
 	// Narrow layout (< 60 columns)
 	if width < 60 {
 		var line1 string
+		idGlyph := activeIdentityGlyph()
 		if autoBadge != "" {
-			prefix := headerIdentityStyle.Render(symIdentity) + " " + headerTitleStyle.Render("NabdCoder") + " " + autoBadge
+			prefix := renderStyledSpan(headerIdentityStyle, idGlyph) + " " + renderStyledSpan(headerTitleStyle, "NabdCoder") + " " + autoBadge
 			avail := width - lipgloss.Width(prefix) - 1
 			displayModel := modelPill
 			if avail >= 4 {
-				line1 = prefix + " " + headerMutedStyle.Render(truncateEnd(displayModel, avail))
+				line1 = prefix + " " + renderStyledSpan(headerMutedStyle, truncateEnd(displayModel, avail))
 			} else if lipgloss.Width(prefix) <= width {
 				line1 = prefix
 			} else {
 				line1 = truncateEnd(prefix, width)
 			}
 		} else {
-			prefix := headerIdentityStyle.Render(symIdentity) + " " + headerTitleStyle.Render("NabdCoder") + "   "
+			prefix := renderStyledSpan(headerIdentityStyle, idGlyph) + " " + renderStyledSpan(headerTitleStyle, "NabdCoder") + "   "
 			availModel := width - lipgloss.Width(prefix)
 			displayModel := modelPill
 			if availModel > 0 && lipgloss.Width(displayModel) > availModel {
 				displayModel = truncateEnd(displayModel, availModel)
 			}
-			line1 = prefix + headerMutedStyle.Render(displayModel)
+			line1 = prefix + renderStyledSpan(headerMutedStyle, displayModel)
 		}
 
 		// Line 2: Sandbox: Off|Proven   0.4k/24k   Iter 0/10
@@ -94,28 +97,29 @@ func renderHeader(m *uiModel, width int) string {
 			line2Text = fmt.Sprintf("%s%s%s%s%s", sandboxText, spacing, ctxMetric, spacing, iterMetric)
 		}
 		if lipgloss.Width(line2Text) > width {
-			sbShort := "SB: Off"
+			sbShortLabel := tr(lang, msgWelcomeSandboxOffShort)
 			if m.sandboxProven {
-				sbShort = "SB: Proven"
+				sbShortLabel = tr(lang, msgWelcomeSandboxOnShort)
 			}
+			sbShort := renderDisplayLine(sbShortLabel, lipgloss.Style{}, false, width, true)
 			line2Text = fmt.Sprintf("%s %s %s", sbShort, ctxMetric, iterMetric)
 		}
 		if lipgloss.Width(line2Text) > width {
 			line2Text = truncateEnd(line2Text, width)
 		}
-		line2 := headerMutedStyle.Render(line2Text)
+		line2 := renderStyledSpan(headerMutedStyle, line2Text)
 
 		return line1 + "\n" + line2 + "\n" + hairline
 	}
 
 	// Desktop / standard terminal layout (>= 60 columns): single line
 	// Format: ● NabdCoder   [Auto: ALL]   <model>   <workspace>   Sandbox: Off|Proven   0.4k/24k   Iter 0/10
-	prefix := headerIdentityStyle.Render(symIdentity) + " " + headerTitleStyle.Render("NabdCoder")
+	prefix := renderStyledSpan(headerIdentityStyle, activeIdentityGlyph()) + " " + renderStyledSpan(headerTitleStyle, "NabdCoder")
 	if autoBadge != "" {
 		prefix += "   " + autoBadge
 	}
 	fixedSuffixText := fmt.Sprintf("   %s   %s   %s", sandboxText, ctxMetric, iterMetric)
-	fixedSuffix := headerMutedStyle.Render(fixedSuffixText)
+	fixedSuffix := renderStyledSpan(headerMutedStyle, fixedSuffixText)
 
 	// Available width for: "   <model>   <workspace>"
 	fixedWidth := lipgloss.Width(prefix) + lipgloss.Width(fixedSuffix)
@@ -150,7 +154,7 @@ func renderHeader(m *uiModel, width int) string {
 		middle = fmt.Sprintf("   %s", modelDisplay)
 	}
 
-	headerLine := prefix + headerMutedStyle.Render(middle) + fixedSuffix
+	headerLine := prefix + renderStyledSpan(headerMutedStyle, middle) + fixedSuffix
 	// Ensure headerLine strictly does not exceed width
 	if lipgloss.Width(headerLine) > width {
 		headerLine = truncateEnd(headerLine, width)
@@ -235,6 +239,10 @@ func truncateEndWithEllipsis(s string, maxLen int) string {
 // formatTurnDuration formats a completed turn's elapsed duration for local
 // display. Sub-second turns return "" so they stay hidden.
 func formatTurnDuration(d time.Duration) string {
+	return formatTurnDurationLang(d, langEN)
+}
+
+func formatTurnDurationLang(d time.Duration, lang uiLang) string {
 	if d < time.Second {
 		return ""
 	}
@@ -242,14 +250,14 @@ func formatTurnDuration(d time.Duration) string {
 	mins := totalSecs / 60
 	secs := totalSecs % 60
 	if mins == 0 {
-		return fmt.Sprintf("Worked for %ds", secs)
+		return trf(lang, msgWorkedSec, secs)
 	}
 	hours := mins / 60
 	remMins := mins % 60
 	if hours > 0 {
-		return fmt.Sprintf("Worked for %dh %dm %ds", hours, remMins, secs)
+		return trf(lang, msgWorkedHourMinSec, hours, remMins, secs)
 	}
-	return fmt.Sprintf("Worked for %dm %ds", mins, secs)
+	return trf(lang, msgWorkedMinSec, mins, secs)
 }
 
 // renderFooter builds a quiet, minimal footer with status, optional local turn
@@ -260,6 +268,7 @@ func renderFooter(m *uiModel, width int) string {
 		width = 80
 	}
 
+	lang := m.activeLang()
 	sep := activeInlineSep()
 	isSecurityPrompt := m.pendingDisclosure != nil || m.awaitingApproval
 
@@ -273,98 +282,96 @@ func renderFooter(m *uiModel, width int) string {
 			spin = sanitizeForDisplay(spin)
 		}
 		spinW := lipgloss.Width(spin)
-		if !isSecurityPrompt && lipgloss.Width(statusText)+spinW+1 > width {
-			statusText = truncateEndWithEllipsis(statusText, max(1, width-spinW-1))
-		}
-		statusPart = spin + " " + renderStyledSpan(footerStatusStyle, statusText)
+		avail := max(1, width-spinW-1)
+		statusPart = spin + " " + renderDisplayLine(statusText, footerStatusStyle, true, avail, !isSecurityPrompt)
 	} else {
 		if statusText == "" {
-			statusText = "Ready"
+			statusText = tr(lang, msgStatusReady)
 		}
 		worked := ""
 		if m.hasLastTurnDuration {
-			worked = formatTurnDuration(m.lastTurnDuration)
+			worked = formatTurnDurationLang(m.lastTurnDuration, lang)
 		}
 		if worked != "" {
 			suffix := sep + worked
 			if isSecurityPrompt || lipgloss.Width(statusText+suffix) <= width {
-				statusPart = renderStyledSpan(footerStatusStyle, statusText) + renderStyledSpan(toolHintStyle, suffix)
+				statusPart = renderDisplaySpansLine([]styledSpanSpec{
+					{text: statusText, style: footerStatusStyle, hasStyle: true},
+					{text: suffix, style: toolHintStyle, hasStyle: true},
+				}, width)
 			} else if rem := width - lipgloss.Width(suffix); rem >= 4 {
-				statusPart = renderStyledSpan(footerStatusStyle, truncateEndWithEllipsis(statusText, rem)) + renderStyledSpan(toolHintStyle, suffix)
+				statusPart = renderDisplaySpansLine([]styledSpanSpec{
+					{text: truncateEndWithEllipsis(statusText, rem), style: footerStatusStyle, hasStyle: true},
+					{text: suffix, style: toolHintStyle, hasStyle: true},
+				}, width)
 			} else {
-				statusPart = renderStyledSpan(footerStatusStyle, truncateEndWithEllipsis(statusText+suffix, width))
+				statusPart = renderDisplayLine(statusText+suffix, footerStatusStyle, true, width, true)
 			}
 		} else {
-			if !isSecurityPrompt && lipgloss.Width(statusText) > width {
-				statusText = truncateEndWithEllipsis(statusText, width)
-			}
-			statusPart = renderStyledSpan(footerStatusStyle, statusText)
+			statusPart = renderDisplayLine(statusText, footerStatusStyle, true, width, !isSecurityPrompt)
 		}
 	}
 
 	wStatus := lipgloss.Width(statusPart)
+	statusMultiLine := strings.Contains(statusPart, "\n")
 
 	if m.pendingDisclosure != nil {
 		var hintPart string
 		check := activeCheckGlyph()
 		if m.disclosureAtBottom() {
+			key := msgFooterDiscBottomShort
 			if width >= 44 {
-				hintPart = renderStyledSpan(scrollBottomReadyStyle, "At Bottom "+check+" (Press Y to send / N to reject)")
-			} else {
-				hintPart = renderStyledSpan(scrollBottomReadyStyle, "At Bottom "+check+" (Y send / N reject)")
+				key = msgFooterDiscBottomFull
 			}
+			hintPart = renderDisplayLine(trf(lang, key, check), scrollBottomReadyStyle, true, width, false)
 		} else {
 			pct := int(m.viewport.ScrollPercent() * 100)
+			key := msgFooterDiscScrollShort
 			if width >= 44 {
-				hintPart = renderStyledSpan(scrollPercentStyle, fmt.Sprintf("Scroll: %d%% (Scroll to end before Y)", pct))
-			} else {
-				hintPart = renderStyledSpan(scrollPercentStyle, fmt.Sprintf("Scroll: %d%% (Scroll to end)", pct))
+				key = msgFooterDiscScrollFull
 			}
+			hintPart = renderDisplayLine(trf(lang, key, pct), scrollPercentStyle, true, width, false)
 		}
 		wHint := lipgloss.Width(hintPart)
-		if wStatus+wHint+2 <= width {
+		if !statusMultiLine && !strings.Contains(hintPart, "\n") && wStatus+wHint+2 <= width {
 			return statusPart + strings.Repeat(" ", width-wStatus-wHint) + hintPart
 		}
 		return statusPart + "\n" + hintPart
 	}
 
 	if m.awaitingApproval {
-		hintPart := renderStyledSpan(footerKeyHintStyle, "Y approve"+sep+"N reject")
+		hintPart := renderDisplayLine(trf(lang, msgFooterApprovalHint, sep), footerKeyHintStyle, true, width, false)
 		wHint := lipgloss.Width(hintPart)
-		if wStatus+wHint+2 <= width {
+		if !statusMultiLine && !strings.Contains(hintPart, "\n") && wStatus+wHint+2 <= width {
 			return statusPart + strings.Repeat(" ", width-wStatus-wHint) + hintPart
 		}
 		return statusPart + "\n" + hintPart
 	}
 
 	hintCandidates := []string{
-		"Enter send" + sep + "Alt+Enter newline" + sep + "Esc cancel" + sep + "Ctrl+O tool" + sep + "/help",
-		"Enter send" + sep + "Ctrl+O expand" + sep + "/help",
-		"Enter send" + sep + "Esc cancel" + sep + "/help",
-		"Enter send" + sep + "/help",
-		"Enter" + sep + "/help",
+		trf(lang, msgFooterHintFull, sep, sep, sep, sep),
+		trf(lang, msgFooterHintExpand, sep, sep),
+		trf(lang, msgFooterHintCancel, sep, sep),
+		trf(lang, msgFooterHintBasic, sep),
+		trf(lang, msgFooterHintMinimal, sep),
 		"/help",
 	}
 
 	for _, cand := range hintCandidates {
-		wHint := lipgloss.Width(cand)
-		if wStatus+wHint+2 <= width {
-			hintPart := renderStyledSpan(footerKeyHintStyle, cand)
+		hintPart := renderDisplayLine(cand, footerKeyHintStyle, true, width, false)
+		wHint := lipgloss.Width(hintPart)
+		if !statusMultiLine && !strings.Contains(hintPart, "\n") && wStatus+wHint+2 <= width {
 			return statusPart + strings.Repeat(" ", width-wStatus-wHint) + hintPart
 		}
 	}
 
-	fallback := "Enter send" + sep + "/help"
-	if width >= lipgloss.Width("Enter send"+sep+"Esc cancel"+sep+"/help") {
-		fallback = "Enter send" + sep + "Esc cancel" + sep + "/help"
+	fallback := trf(lang, msgFooterHintBasic, sep)
+	if cancelCand := trf(lang, msgFooterHintCancel, sep, sep); width >= lipgloss.Width(cancelCand) {
+		fallback = cancelCand
 	} else if lipgloss.Width(fallback) > width {
-		if lipgloss.Width("/help") <= width {
-			fallback = "/help"
-		} else {
-			fallback = truncateEndWithEllipsis("/help", width)
-		}
+		fallback = "/help"
 	}
-	return statusPart + "\n" + renderStyledSpan(footerKeyHintStyle, fallback)
+	return statusPart + "\n" + renderDisplayLine(fallback, footerKeyHintStyle, true, width, true)
 }
 
 // formatToolSummary produces a clear, structured one-line summary of a tool execution.
@@ -1590,7 +1597,7 @@ func renderMessageCard(msg Message, width int, isLastTool bool, expanded bool) s
 
 	case "local":
 		body := sanitizeForDisplay(msg.Content)
-		bar := localBarStyle.Render(activeBarGlyph() + "  ")
+		bar := renderStyledSpan(localBarStyle, activeBarGlyph()+"  ")
 		lines := strings.Split(body, "\n")
 		var b strings.Builder
 		reshape := arabicReshapeEnabled()
@@ -1601,7 +1608,7 @@ func renderMessageCard(msg Message, width int, isLastTool bool, expanded bool) s
 			if reshape && needsArabicDisplay(l) {
 				b.WriteString(wrapIndentedArabic(bar, bar, l, localTextStyle, true, width))
 			} else {
-				b.WriteString(wrapIndented(bar, bar, localTextStyle.Render(l), width))
+				b.WriteString(wrapIndented(bar, bar, renderStyledSpan(localTextStyle, l), width))
 			}
 		}
 		return b.String()
@@ -1621,41 +1628,46 @@ func formatHelp() string {
 }
 
 func formatHelpWithProject(snap projectContextSnapshot) string {
+	return formatHelpWithProjectLang(snap, langEN)
+}
+
+func formatHelpWithProjectLang(snap projectContextSnapshot, lang uiLang) string {
 	var b strings.Builder
-	b.WriteString("=== NabdCoder Help ===\nCommands:\n")
+	b.WriteString(tr(lang, msgHelpTitle) + "\n" + tr(lang, msgHelpCommandsHeader) + "\n")
 	for _, cmd := range slashCommands {
 		cmdAlias := fmt.Sprintf("/%s, %s", cmd.Name, cmd.Name)
-		fmt.Fprintf(&b, "  %-15s - %s\n", cmdAlias, cmd.Description)
+		fmt.Fprintf(&b, "  %-15s - %s\n", cmdAlias, slashCommandDescription(cmd, lang))
 	}
-	b.WriteString("  undo [path]     - Restore file from shadow backup\n")
-	b.WriteString("  exit, quit      - Exit NabdCoder\n\n")
-	b.WriteString("Auto-approval (NABD_AUTO_APPROVE or /auto):\n")
-	b.WriteString("  off      - every tool approval and disclosure needs a manual decision (default)\n")
-	b.WriteString("  readonly - read-only tool output is disclosed automatically unless the advisory secret heuristic matches; that heuristic is not a guarantee\n")
-	b.WriteString("  all      - needs an explicit y to enable; bypasses approvals and disclosure review, except go_verify and mcp_call (and web_search, web_fetch, memory_save) which always need a manual approval\n")
-	b.WriteString("  A mode change never authorizes tool calls that were already requested.\n\n")
+	fmt.Fprintf(&b, "  %-15s - %s\n", "undo [path]", tr(lang, msgHelpUndoDesc))
+	fmt.Fprintf(&b, "  %-15s - %s\n\n", "exit, quit", tr(lang, msgHelpExitDesc))
+	b.WriteString(tr(lang, msgHelpAutoHeader) + "\n")
+	b.WriteString(tr(lang, msgHelpAutoOffDesc) + "\n")
+	b.WriteString(tr(lang, msgHelpAutoReadOnlyDesc) + "\n")
+	b.WriteString(tr(lang, msgHelpAutoAllDesc) + "\n")
+	b.WriteString(tr(lang, msgHelpAutoBatchNote) + "\n\n")
 	if snap.Disabled {
-		b.WriteString("Project Commands: disabled via NABD_NO_PROJECT_RULES=1\n")
-		b.WriteString("Project Skills: disabled via NABD_NO_PROJECT_RULES=1\n\n")
+		b.WriteString(trf(lang, msgHelpProjectCmdsDisabled, ProjectRulesDisableEnv) + "\n")
+		b.WriteString(trf(lang, msgHelpProjectSkillsDis, ProjectRulesDisableEnv) + "\n\n")
 	} else {
 		if len(snap.Commands) > 0 {
-			b.WriteString("Project Commands (.nabd/commands/*.md):\n")
+			b.WriteString(tr(lang, msgHelpProjectCmdsHeader) + "\n")
+			projPrefix := tr(lang, msgSlashProjectPrefix)
 			for _, cmd := range snap.Commands {
 				cmdName := "/" + sanitizeForDisplay(cmd.Name)
-				fmt.Fprintf(&b, "  %-15s - [project] %s\n", cmdName, sanitizeForDisplay(cmd.Description))
+				fmt.Fprintf(&b, "  %-15s - %s%s\n", cmdName, projPrefix, sanitizeForDisplay(cmd.Description))
 			}
 			b.WriteString("\n")
 		}
 		if len(snap.Skills) > 0 {
-			fmt.Fprintf(&b, "Project Skills (.agents/skills/<name>/SKILL.md): %d indexed (use /skills to list, /skill <name> [args] to load)\n\n", len(snap.Skills))
+			b.WriteString(trf(lang, msgHelpProjectSkillsLine, len(snap.Skills)) + "\n\n")
 		}
 	}
-	b.WriteString(`Keybindings:
-  Enter           - Send prompt to model
-  Alt+Enter/Ctrl+J- Insert newline in multi-line prompt
-  Up / Down       - Navigate prompt history (at line 0)
-  Esc             - Cancel active request (or reject approval/disclosure)
-  Ctrl+O          - Toggle last tool output full view / summary
-  Ctrl+C          - Force quit`)
+	b.WriteString(tr(lang, msgHelpKeybindingsHeader) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyEnter) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyAltEnter) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyUpDown) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyEsc) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyCtrlO) + "\n")
+	b.WriteString(tr(lang, msgHelpKeyCtrlC))
 	return b.String()
 }

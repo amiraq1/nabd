@@ -183,6 +183,9 @@ type uiModel struct {
 	pendingInlinePrints     []string
 	termHeight              int
 	approvalOverflowPrinted bool
+
+	// UI localization (en default, or ar via --lang / NABD_LANG).
+	lang uiLang
 }
 
 func buildSystemPrompt(reg *tools.Registry) string {
@@ -197,22 +200,33 @@ func buildSystemPrompt(reg *tools.Registry) string {
 }
 
 func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApproveMode) uiModel {
+	return initialModelWithLang(reg, client, resolveUILang(nil, os.Getenv), autoMode...)
+}
+
+func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, autoMode ...AutoApproveMode) uiModel {
+	if _, ok := uiCatalog[lang]; !ok {
+		lang = langEN
+	}
 	mode := AutoApproveOff
 	if len(autoMode) > 0 {
 		mode = autoMode[0]
 	}
 
 	ti := textinput.New()
-	ti.Placeholder = "Message to NabdCoder... (Ctrl+C to quit)"
+	if lang != langAR {
+		ti.Placeholder = tr(langEN, msgPlaceholderInput)
+	}
 	ti.Focus()
 	ti.Width = 80
 
 	ta := textarea.New()
-	ta.Placeholder = "Message to NabdCoder... (Enter to send, Alt+Enter for newline, Ctrl+C to quit)"
+	if lang != langAR {
+		ta.Placeholder = tr(langEN, msgPlaceholderArea)
+	}
 	ta.Focus()
 	ta.ShowLineNumbers = false
 	ta.SetHeight(1)
-	ta.Prompt = symPrompt + " "
+	ta.Prompt = activePromptGlyph() + " "
 	ta.SetWidth(76)
 	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(colorAccent)
 	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(colorAccent)
@@ -243,7 +257,7 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 		workspace = cwd
 	}
 	projectCtx := loadProjectContext(context.Background(), projectWorkspace)
-	pal := slashPalette{}
+	pal := slashPalette{lang: lang}
 	pal.setProjectCommands(projectCtx.CommandDefs())
 
 	destination := "unknown model endpoint"
@@ -283,34 +297,34 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 	if mode == AutoApproveAll {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: "⚠️ WARNING: Auto-approve mode is ALL. Set by " + AutoApproveEnv + ". Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. go_verify and mcp_call (and web_search, web_fetch, memory_save) still require a manual approval on every call.",
+			Content: trf(lang, msgWarnAutoAllStartup, AutoApproveEnv),
 		})
 	}
 	if projectCtx.ConfigError != "" {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: "Project rules configuration error (failing closed): " + projectCtx.ConfigError,
+			Content: trf(lang, msgProjectRulesConfigError, projectCtx.ConfigError),
 		})
 	} else if projectCtx.HasRules() {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Loaded project rules from %s (%d bytes, lower priority, untrusted repo content). Use /status for details or %s=1 to disable.", projectCtx.RulesFile, projectCtx.RulesSize, ProjectRulesDisableEnv),
+			Content: trf(lang, msgProjectRulesLoaded, projectCtx.RulesFile, projectCtx.RulesSize, ProjectRulesDisableEnv),
 		})
 	} else if projectCtx.RulesError != "" {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: "Project rules rejected: " + projectCtx.RulesError,
+			Content: trf(lang, msgProjectRulesRejected, projectCtx.RulesError),
 		})
 	}
 	if projectCtx.CommandsError != "" {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: "Project commands scan error: " + projectCtx.CommandsError,
+			Content: trf(lang, msgProjectCommandsError, projectCtx.CommandsError),
 		})
 	} else if projectCtx.CommandsIncomplete {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Project commands scan incomplete (%d loaded; directory/limit reached). See /status.", len(projectCtx.Commands)),
+			Content: trf(lang, msgProjectCommandsInc, len(projectCtx.Commands)),
 		})
 	}
 
@@ -338,11 +352,12 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 		autoApprove:   mode,
 		toolQueueMode: mode,
 		keySource:     keyStatus,
-		status:        "Ready",
+		status:        tr(lang, msgStatusReady),
 		baseHeight:    20,
 		palette:       pal,
 		projectCtx:    projectCtx,
 		nowFn:         time.Now,
+		lang:          lang,
 	}
 	m.refresh()
 	return m
@@ -418,11 +433,11 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// key leave the current mode untouched.
 			if key == "y" || key == "yes" {
 				m.autoApprove = pending
-				m.status = "Auto-approval: " + string(pending)
-				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarning(pending)})
+				m.status = m.tf(msgStatusAutoApproval, string(pending))
+				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarningLang(pending, m.activeLang())})
 			} else {
-				m.status = "Auto-approval unchanged"
-				m.messages = append(m.messages, Message{Role: "local", Content: "Auto-approval request cancelled; mode remains " + string(m.autoApprove) + "."})
+				m.status = m.t(msgStatusAutoUnchanged)
+				m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgAutoCancelledNotice, string(m.autoApprove))})
 			}
 			m.refresh()
 			return m, nil
@@ -439,7 +454,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if idx >= 0 {
 					m.queueInlineExpandedTool(idx)
 				} else {
-					m.status = "No tool output to expand"
+					m.status = m.t(msgStatusNoToolToExpand)
 				}
 				return m, nil
 			}
@@ -455,7 +470,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			key := strings.ToLower(msg.String())
 			if key == "y" || key == "yes" {
 				if !m.disclosureAtBottom() {
-					m.status = "Scroll to the end before approving disclosure"
+					m.status = m.t(msgStatusScrollToEndBeforeY)
 					return m, nil
 				}
 				m.messages = append(m.messages, *m.pendingDisclosure)
@@ -476,10 +491,10 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.Type == tea.KeyEsc {
 				id := m.pendingDisclosure.ToolCallID
 				m.cancelActiveTask()
-				m.status = "Cancelled by user"
+				m.status = m.t(msgStatusCancelled)
 				m.messages = append(m.messages,
 					Message{Role: "tool", ToolCallID: id, Content: "Tool output disclosure rejected by user.", Display: "Tool output disclosure rejected"},
-					Message{Role: "local", Content: "Operation cancelled."},
+					Message{Role: "local", Content: m.t(msgOperationCancelled)},
 				)
 				m.refresh()
 				return m, nil
@@ -515,7 +530,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m.advance()
 				}
 				m.approval = approvalPreview{}
-				m.status = "Executing: " + sanitizeForDisplay(tc.Function.Name)
+				m.status = m.tf(msgStatusExecuting, sanitizeForDisplay(tc.Function.Name))
 				m.refresh()
 				return m, m.launchTool(tc, &approval)
 			}
@@ -547,7 +562,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 					display += " (audit recording failed)"
 				}
 				m.cancelActiveTask()
-				m.status = "Cancelled by user"
+				m.status = m.t(msgStatusCancelled)
 				m.messages = append(m.messages,
 					Message{
 						Role:       "tool",
@@ -555,7 +570,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 						Content:    content,
 						Display:    display,
 					},
-					Message{Role: "local", Content: "Operation cancelled."},
+					Message{Role: "local", Content: m.t(msgOperationCancelled)},
 				)
 				m.refresh()
 				return m, nil
@@ -607,8 +622,8 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEsc:
 			if m.busy {
 				m.cancelActiveTask()
-				m.status = "Cancelled by user"
-				m.messages = append(m.messages, Message{Role: "local", Content: "Operation cancelled."})
+				m.status = m.t(msgStatusCancelled)
+				m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgOperationCancelled)})
 				m.refresh()
 				return m, nil
 			}
@@ -691,7 +706,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.completeTurnTimer()
 			m.taskGen++
 			m.busy = false
-			m.status = "Ready"
+			m.status = m.t(msgStatusReady)
 			m.refresh()
 			return m, nil
 		}
@@ -707,7 +722,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resetTurnTimer()
 			m.taskGen++
 			m.busy = false
-			m.status = "Iteration limit"
+			m.status = m.t(msgStatusIterationLimit)
 			m.refresh()
 			return m, nil
 		}
@@ -733,7 +748,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resetTurnTimer()
 			m.taskGen++
 			m.busy = false
-			m.status = "Blocked repeated tool call"
+			m.status = m.t(msgStatusBlockedRepeat)
 			m.refresh()
 			return m, nil
 		}
@@ -778,7 +793,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.pendingDisclosure = &msg.toolMsg
-		m.status = "Review tool output; scroll to end, then approve [y/n]"
+		m.status = m.t(msgStatusReviewDisclosure)
 		m.refreshDisclosure()
 		return m, nil
 	case errorMsg:
@@ -786,7 +801,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cancelActiveTask()
-		m.status = "Error"
+		m.status = m.t(msgStatusError)
 		m.messages = append(m.messages, Message{Role: "error", Content: msg.err.Error()})
 		m.refresh()
 		return m, nil
@@ -796,22 +811,22 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.finishCopy()
 		if msg.err != nil {
-			m.status = "Clipboard error"
-			m.messages = append(m.messages, Message{Role: "local", Content: "Clipboard error: " + sanitizeSingleLineDisplay(msg.err.Error())})
+			m.status = m.t(msgStatusClipboardError)
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgCopyErrPrefix, sanitizeSingleLineDisplay(msg.err.Error()))})
 		} else {
-			targetDesc := "last reply"
+			targetDesc := m.t(msgCopyTargetReply)
 			if msg.target == targetCode {
-				targetDesc = "code block"
+				targetDesc = m.t(msgCopyTargetCode)
 			} else if msg.target == targetTool {
-				targetDesc = "tool output"
+				targetDesc = m.t(msgCopyTargetTool)
 			}
 			var statusText string
 			if msg.result.Unconfirmed {
-				statusText = fmt.Sprintf("Clipboard request for %s sent via OSC 52 (%d bytes); terminal acceptance not confirmed", targetDesc, msg.result.Bytes)
+				statusText = m.tf(msgCopyOSC52, targetDesc, msg.result.Bytes)
 			} else if msg.result.RemoteSSH {
-				statusText = fmt.Sprintf("Copied %s (%d bytes via %s [remote SSH])", targetDesc, msg.result.Bytes, sanitizeSingleLineDisplay(msg.result.Method))
+				statusText = m.tf(msgCopyRemoteSSH, targetDesc, msg.result.Bytes, sanitizeSingleLineDisplay(msg.result.Method))
 			} else {
-				statusText = fmt.Sprintf("Copied %s (%d bytes via %s)", targetDesc, msg.result.Bytes, sanitizeSingleLineDisplay(msg.result.Method))
+				statusText = m.tf(msgCopyLocal, targetDesc, msg.result.Bytes, sanitizeSingleLineDisplay(msg.result.Method))
 			}
 			statusText = sanitizeSingleLineDisplay(statusText)
 			m.status = statusText
@@ -819,7 +834,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.secretWarning {
 				m.messages = append(m.messages, Message{
 					Role:    "local",
-					Content: "⚠️ Advisory: copied text resembles a credential (heuristic only); verify before pasting into untrusted targets.",
+					Content: m.t(msgCopySecretAdvisory),
 				})
 			}
 		}
@@ -841,13 +856,13 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m uiModel) advance() (tea.Model, tea.Cmd) {
 	if len(m.pendingTools) == 0 {
-		m.status = "Analyzing results..."
+		m.status = m.t(msgStatusAnalyzing)
 		m.refresh()
 		return m.startLLM()
 	}
 	next := m.pendingTools[0]
 	if !m.registry.Has(next.Function.Name) {
-		m.status = "Running: " + sanitizeForDisplay(next.Function.Name)
+		m.status = m.tf(msgStatusRunning, sanitizeForDisplay(next.Function.Name))
 		m.refresh()
 		return m, m.launchTool(next, nil)
 	}
@@ -882,7 +897,7 @@ func (m uiModel) advance() (tea.Model, tea.Cmd) {
 				return m.advance()
 			}
 			m.approval = approvalPreview{}
-			m.status = "Executing: " + sanitizeForDisplay(next.Function.Name)
+			m.status = m.tf(msgStatusExecuting, sanitizeForDisplay(next.Function.Name))
 			m.refresh()
 			return m, m.launchTool(next, &approval)
 		}
@@ -890,7 +905,7 @@ func (m uiModel) advance() (tea.Model, tea.Cmd) {
 		m.awaitingApproval = true
 		m.approvalOverflowPrinted = false
 		m.approval = preview
-		m.status = "Approval required [y/n]"
+		m.status = m.t(msgStatusApprovalRequired)
 		m.refresh()
 		if m.inline {
 			m.queueInlineApprovalOverflowPreview(next)
@@ -898,7 +913,7 @@ func (m uiModel) advance() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.approval = approvalPreview{}
-	m.status = "Running: " + sanitizeForDisplay(next.Function.Name)
+	m.status = m.tf(msgStatusRunning, sanitizeForDisplay(next.Function.Name))
 	m.refresh()
 	return m, m.launchTool(next, nil)
 }
@@ -997,8 +1012,8 @@ func (m *uiModel) disclosureAtBottom() bool {
 }
 
 func (m *uiModel) syncDisclosureAfterScroll() {
-	if m.pendingDisclosure != nil && m.disclosureAtBottom() && m.status == "Scroll to the end before approving disclosure" {
-		m.status = "Review tool output; scroll to end, then approve [y/n]"
+	if m.pendingDisclosure != nil && m.disclosureAtBottom() && isDisclosureScrollReminderStatus(m.status) {
+		m.status = m.t(msgStatusReviewDisclosure)
 	}
 }
 
@@ -1039,7 +1054,7 @@ func (m uiModel) startLLM() (tea.Model, tea.Cmd) {
 	if rulesOmitted {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Project rules (%s) omitted for this request: exceeds remaining context budget.", m.projectCtx.RulesFile),
+			Content: m.tf(msgProjectRulesOmitted, m.projectCtx.RulesFile),
 		})
 		m.refresh()
 	}
@@ -1055,31 +1070,22 @@ func (m uiModel) View() string {
 	b.WriteString(m.viewport.View() + "\n")
 	if m.pendingDisclosure != nil {
 		if warnings := advisorySecretWarnings(m.pendingDisclosure.Content); len(warnings) > 0 {
-			warnWidth := max(10, m.viewport.Width-2)
-			alert := advisoryAlertBoxStyle.Width(warnWidth).Render("⚠️  ADVISORY WARNING: Potential credentials detected in tool output!\n" + strings.Join(warnings, "\n"))
-			b.WriteString(alert + "\n")
+			b.WriteString(m.renderDisclosureAlertBox(m.viewport.Width, warnings) + "\n")
 		}
-		prompt := approvalPromptStyle.Render("Send the displayed tool output to the model? [Y/N]")
-		b.WriteString(wrapIndented("", "", prompt, m.viewport.Width) + "\n")
+		b.WriteString(m.renderDisclosurePrompt(m.viewport.Width) + "\n")
 	} else if m.awaitingApproval && len(m.pendingTools) > 0 {
 		tc := m.pendingTools[0]
-		prompt := approvalPromptStyle.Render(fmt.Sprintf("Approve %s? [Y/N]", sanitizeForDisplay(tc.Function.Name)))
-		b.WriteString(wrapIndented("", "", prompt, m.viewport.Width) + "\n")
+		b.WriteString(m.renderApprovalPrompt(tc.Function.Name, m.viewport.Width) + "\n")
 		if m.approval.Summary != "" {
 			b.WriteString(renderApprovalSummary(m.approval.Summary, m.viewport.Width) + "\n")
 		}
 	} else {
-		var inputView string
-		if m.textArea.Value() != "" || m.textInput.Value() == "" {
-			inputView = m.textArea.View()
-		} else {
-			inputView = m.textInput.View()
-		}
 		boxWidth := max(10, m.viewport.Width-2)
+		inputView := m.renderComposerInputView(boxWidth)
 		if m.palette.open {
 			b.WriteString(renderSlashPalette(&m.palette, m.viewport.Width, m.maxPaletteRows()) + "\n")
 		}
-		b.WriteString(composerBoxStyle.Width(boxWidth).Render(inputView) + "\n")
+		b.WriteString(renderStyledBox(composerBoxStyle, boxWidth, inputView) + "\n")
 	}
 	b.WriteString(renderFooter(&m, m.viewport.Width))
 	return b.String()
@@ -1404,15 +1410,15 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 		m.messages = []Message{{Role: "system", Content: buildSystemPrompt(m.registry)}}
 		if m.inline {
 			m.printedMsgCount = 1
-			m.pendingInlinePrints = []string{renderInlineSessionCleared(m.renderWidth())}
+			m.pendingInlinePrints = []string{renderInlineSessionClearedLang(m.renderWidth(), m.activeLang())}
 		}
 		if m.projectCtx.HasRules() {
 			m.messages = append(m.messages, Message{
 				Role:    "local",
-				Content: fmt.Sprintf("Conversation cleared. Active project rules remain: %s (%d bytes, lower priority, untrusted repo content).", m.projectCtx.RulesFile, m.projectCtx.RulesSize),
+				Content: m.tf(msgClearRulesRemain, m.projectCtx.RulesFile, m.projectCtx.RulesSize),
 			})
 		}
-		m.status = "Ready"
+		m.status = m.t(msgStatusReady)
 		m.clearInput()
 		m.refresh()
 		return m, nil
@@ -1446,7 +1452,7 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 		return m.handleAutoCommand(arg)
 	}
 	if input == "/help" || input == "help" {
-		m.messages = append(m.messages, Message{Role: "local", Content: formatHelpWithProject(m.projectCtx)})
+		m.messages = append(m.messages, Message{Role: "local", Content: formatHelpWithProjectLang(m.projectCtx, m.activeLang())})
 		m.clearInput()
 		m.refresh()
 		return m, nil
@@ -1462,9 +1468,9 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 		case "skills":
 			m.clearInput()
 			if strings.TrimSpace(cmdArgs) != "" {
-				m.messages = append(m.messages, Message{Role: "local", Content: "Usage: /skills (use /skill <name> [args] to load a skill)"})
+				m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgSkillsUsage)})
 			} else {
-				m.messages = append(m.messages, Message{Role: "local", Content: formatProjectSkillsList(m.projectCtx, m.viewport.Width)})
+				m.messages = append(m.messages, Message{Role: "local", Content: formatProjectSkillsListLang(m.projectCtx, m.viewport.Width, m.activeLang())})
 			}
 			m.refresh()
 			return m, nil
@@ -1485,13 +1491,13 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 			expanded, err := expandProjectCommand(cmd, cmdArgs)
 			if err != nil {
 				m.clearInput()
-				m.messages = append(m.messages, Message{Role: "local", Content: "Project command error: " + sanitizeForDisplay(err.Error())})
+				m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgProjectCmdError, sanitizeForDisplay(err.Error()))})
 				m.refresh()
 				return m, nil
 			}
 			m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 			m.messages = append(m.messages,
-				Message{Role: "local", Content: fmt.Sprintf("Project command /%s (source: %s; untrusted repository template)", cmd.Name, cmd.SourcePath)},
+				Message{Role: "local", Content: m.tf(msgProjectCmdNotice, cmd.Name, cmd.SourcePath)},
 				Message{Role: "user", Content: expanded},
 			)
 			m.clearInput()
@@ -1500,7 +1506,7 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 			m.iteration = 0
 			m.callCounts = make(map[string]int)
 			m.startTurnTimer()
-			m.status = "Thinking..."
+			m.status = m.t(msgStatusThinking)
 			m.refresh()
 			return m.startLLM()
 		}
@@ -1514,7 +1520,7 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 	m.iteration = 0
 	m.callCounts = make(map[string]int)
 	m.startTurnTimer()
-	m.status = "Thinking..."
+	m.status = m.t(msgStatusThinking)
 	m.refresh()
 	return m.startLLM()
 }
@@ -1525,12 +1531,12 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	// prompt cannot be confirmed later by an unrelated keypress.
 	m.autoConfirm = nil
 	if arg == "" {
-		content := fmt.Sprintf("Auto-approval mode: %s\nUsage: /auto off | readonly | all", m.autoApprove)
-		content += "\nreadonly: output of read-only tools is disclosed automatically whenever the advisory secret heuristic finds nothing. That heuristic is not comprehensive, so a clean result does not prove the output has no secrets."
-		content += "\ngo_verify and mcp_call (as well as web_search, web_fetch, and memory_save) always require a manual execution approval, in every mode including all."
-		content += "\nChanging mode never authorizes tool calls that were already requested: a batch keeps the mode it was queued under."
+		content := m.tf(msgAutoUsage, m.autoApprove)
+		content += "\n" + m.t(msgAutoReadOnlyNote)
+		content += "\n" + m.t(msgAutoManualAlwaysNote)
+		content += "\n" + m.t(msgAutoBatchFrozenNote)
 		if m.autoApprove == AutoApproveAll {
-			content += "\n⚠️ WARNING: In 'all' mode, tool approvals and disclosures are bypassed. Tool outputs and potential credentials may be sent to the model provider."
+			content += "\n" + m.t(msgAutoAllActiveWarn)
 		}
 		m.messages = append(m.messages, Message{Role: "local", Content: content})
 		m.refresh()
@@ -1539,7 +1545,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 
 	mode, err := ParseAutoApproveMode(arg)
 	if err != nil {
-		m.messages = append(m.messages, Message{Role: "local", Content: fmt.Sprintf("Error: %v", err)})
+		m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgAutoError, err)})
 		m.refresh()
 		return *m, nil
 	}
@@ -1547,7 +1553,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	if m.awaitingApproval || m.pendingDisclosure != nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Cannot change auto-approval mode while a tool approval or disclosure is pending. Please approve or reject the pending action first.",
+			Content: m.t(msgAutoCannotChangePending),
 		})
 		m.refresh()
 		return *m, nil
@@ -1558,18 +1564,17 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 		// needs an explicit confirmation instead of a single command.
 		pending := mode
 		m.autoConfirm = &pending
-		m.status = "Confirm /auto all [y/N]"
+		m.status = m.t(msgStatusConfirmAutoAll)
 		m.messages = append(m.messages, Message{
-			Role: "local",
-			Content: "Enable auto-approval ALL for this session? This bypasses tool execution approvals (except go_verify and mcp_call, plus web_search, web_fetch, and memory_save) and output disclosure review.\n" +
-				"Press y to enable; Esc, Enter or any other key cancels and keeps the current mode.",
+			Role:    "local",
+			Content: m.t(msgAutoConfirmPrompt),
 		})
 		m.refresh()
 		return *m, nil
 	}
 
 	m.autoApprove = mode
-	m.messages = append(m.messages, Message{Role: "local", Content: "Auto-approval mode set to: " + string(mode)})
+	m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgAutoSetTo, string(mode))})
 	m.refresh()
 	return *m, nil
 }
@@ -1577,7 +1582,11 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 // autoApproveAllWarning is the single ALL-mode warning shared by the startup
 // path and the interactive confirmation, so the two cannot drift apart.
 func autoApproveAllWarning(mode AutoApproveMode) string {
-	return fmt.Sprintf("Auto-approval mode set to: %s\n⚠️ WARNING: Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. go_verify and mcp_call (plus web_search, web_fetch, and memory_save) still require a manual approval on every call.", mode)
+	return autoApproveAllWarningLang(mode, langEN)
+}
+
+func autoApproveAllWarningLang(mode AutoApproveMode, lang uiLang) string {
+	return trf(lang, msgAutoAllSetWarning, mode)
 }
 
 func (m *uiModel) finishCopy() {
@@ -1627,7 +1636,7 @@ func parseCopyCommand(input string) (isCopy bool, target copyTarget, ok bool) {
 func (m *uiModel) handleCopyCommand(target copyTarget, usageOK bool) (tea.Model, tea.Cmd) {
 	m.clearInput()
 	if !usageOK {
-		m.messages = append(m.messages, Message{Role: "local", Content: "Usage: /copy, /copy code, or /copy tool"})
+		m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgCopyUsage)})
 		m.refresh()
 		return *m, nil
 	}
@@ -1637,13 +1646,13 @@ func (m *uiModel) handleCopyCommand(target copyTarget, usageOK bool) (tea.Model,
 		userMsg := err.Error()
 		switch {
 		case errors.Is(err, errNothingToCopy):
-			userMsg = "Nothing to copy yet."
+			userMsg = m.t(msgCopyNothing)
 		case errors.Is(err, errNoCodeBlock):
-			userMsg = "No code block found in last reply."
+			userMsg = m.t(msgCopyNoCode)
 		case errors.Is(err, errNoToolOutput):
-			userMsg = "No tool output to copy."
+			userMsg = m.t(msgCopyNoTool)
 		case errors.Is(err, errInvalidUsage):
-			userMsg = "Usage: /copy, /copy code, or /copy tool"
+			userMsg = m.t(msgCopyUsage)
 		}
 		m.messages = append(m.messages, Message{Role: "local", Content: userMsg})
 		m.refresh()
@@ -1651,7 +1660,7 @@ func (m *uiModel) handleCopyCommand(target copyTarget, usageOK bool) (tea.Model,
 	}
 
 	if len(text) > maxClipboardSize {
-		m.messages = append(m.messages, Message{Role: "local", Content: "Text exceeds clipboard limit (256 KiB)"})
+		m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgCopyTooLarge)})
 		m.refresh()
 		return *m, nil
 	}
@@ -1663,7 +1672,7 @@ func (m *uiModel) handleCopyCommand(target copyTarget, usageOK bool) (tea.Model,
 	m.copyCancel = cancel
 	gen := m.copyGen
 
-	m.status = "Copying to clipboard..."
+	m.status = m.t(msgStatusCopying)
 	fn := m.clipboardFn
 	if fn == nil {
 		env := detectSystemEnv()
@@ -1695,7 +1704,7 @@ func (m *uiModel) handleCompactCommand() (tea.Model, tea.Cmd) {
 	if m.busy || m.awaitingApproval || m.pendingDisclosure != nil {
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Cannot compact while an operation or approval is in progress.",
+			Content: m.t(msgCompactBusy),
 		})
 		m.refresh()
 		return *m, nil
@@ -1709,8 +1718,7 @@ func (m *uiModel) handleCompactCommand() (tea.Model, tea.Cmd) {
 	runtime.ReadMemStats(&ms)
 	heapAllocMB := float64(ms.HeapAlloc) / (1024 * 1024)
 
-	content := fmt.Sprintf("Compacted %d tool outputs (~%s reduced in session buffer). HeapAlloc: %.1f MiB.",
-		compacted, formatBytes(reduced), heapAllocMB)
+	content := m.tf(msgCompactResult, compacted, formatBytes(reduced), heapAllocMB)
 	m.messages = append(m.messages, Message{Role: "local", Content: content})
 	m.refresh()
 	return *m, nil
@@ -1743,64 +1751,67 @@ func splitSlashCommandInput(input string) (name string, args string, ok bool) {
 }
 
 func (m *uiModel) formatStatus() string {
+	lang := m.activeLang()
 	tokens := estimateSessionTokens(m.messages, m.projectCtx)
 	budget := m.historyBudget
 	var b strings.Builder
-	b.WriteString("=== NabdCoder Status ===\n")
-	fmt.Fprintf(&b, "Auto-approve: %s\n", m.autoApprove)
+	b.WriteString(tr(lang, msgStatusTitle) + "\n")
+	b.WriteString(trf(lang, msgStatusAutoApprove, m.autoApprove) + "\n")
 	if at, failures, lastSuccess, cleanupErr := m.registry.ShadowCleanupStatus(); cleanupErr != nil {
-		fmt.Fprintf(&b, "Shadow cleanup: FAILING (%d consecutive) at %s: %s\n", failures, at.UTC().Format("2006-01-02T15:04:05Z"), clip(sanitizeForDisplay(cleanupErr.Error()), 160))
+		b.WriteString(trf(lang, msgStatusShadowFailing, failures, at.UTC().Format("2006-01-02T15:04:05Z"), clip(sanitizeForDisplay(cleanupErr.Error()), 160)) + "\n")
 	} else {
 		last := lastSuccess
 		if last.IsZero() {
 			last = at
 		}
 		if !last.IsZero() {
-			fmt.Fprintf(&b, "Shadow cleanup: ok (%s)\n", last.UTC().Format("2006-01-02T15:04:05Z"))
+			b.WriteString(trf(lang, msgStatusShadowOK, last.UTC().Format("2006-01-02T15:04:05Z")) + "\n")
 		}
 	}
 	if m.registry != nil && !m.registry.ShadowDirectorySyncSupported() {
-		b.WriteString("Shadow durability: directory sync unsupported on this platform; the newest backup may not survive a sudden power loss (see docs/THREAT_MODEL.md)\n")
+		b.WriteString(tr(lang, msgStatusShadowDurability) + "\n")
 	}
-	fmt.Fprintf(&b, "Provider: %s\n", m.provider)
+	b.WriteString(trf(lang, msgStatusProvider, m.provider) + "\n")
 	if m.provider == "gemini" {
-		searchStatus := "off"
+		searchStatus := tr(lang, msgStatusOff)
 		if m.searchEnabled {
-			searchStatus = "on"
+			searchStatus = tr(lang, msgStatusOn)
 		}
-		fmt.Fprintf(&b, "Search Grounding: %s\n", searchStatus)
+		b.WriteString(trf(lang, msgStatusSearchGrounding, searchStatus) + "\n")
 	}
-	fmt.Fprintf(&b, "Model: %s\n", m.modelName)
-	fmt.Fprintf(&b, "Destination: %s\n", m.destination)
+	b.WriteString(trf(lang, msgStatusModel, m.modelName) + "\n")
+	b.WriteString(trf(lang, msgStatusDestination, m.destination) + "\n")
 	keyDiag := m.keySource
 	if keyDiag == "" {
-		keyDiag = "none"
+		keyDiag = tr(lang, msgStatusKeyNone)
 	}
-	fmt.Fprintf(&b, "API Key: %s\n", keyDiag)
-	sandboxStr := "Disabled"
+	b.WriteString(trf(lang, msgStatusAPIKey, keyDiag) + "\n")
+	sandboxStr := tr(lang, msgStatusSandboxDisabled)
 	if m.sandboxProven {
-		sandboxStr = "Proven (active execution restrictions)"
+		sandboxStr = tr(lang, msgStatusSandboxProven)
 	}
-	fmt.Fprintf(&b, "Sandbox: %s\n", sandboxStr)
+	b.WriteString(trf(lang, msgStatusSandbox, sandboxStr) + "\n")
 	if m.registry != nil && m.registry.IsREAEnabled() {
 		bin, target := m.registry.READetails()
-		fmt.Fprintf(&b, "REA Reverse Engineering: Enabled (bin: %s, target: %s)\n", bin, target)
+		b.WriteString(trf(lang, msgStatusREAEnabled, bin, target) + "\n")
 	} else {
-		b.WriteString("REA Reverse Engineering: Disabled (opt-in via NABD_REA_MCP_BIN)\n")
+		b.WriteString(tr(lang, msgStatusREADisabled) + "\n")
 	}
-	webProvider := "disabled"
+	webProvider := tr(lang, msgStatusDisabled)
 	if m.registry != nil {
-		webProvider = m.registry.WebSearchProvider()
+		if wp := m.registry.WebSearchProvider(); wp != "disabled" || lang == langEN {
+			webProvider = wp
+		}
 	}
-	fmt.Fprintf(&b, "Web Search: %s\n", webProvider)
-	fmt.Fprintf(&b, "Project Rules: %s\n", formatProjectRulesStatus(m.projectCtx))
-	fmt.Fprintf(&b, "Project Commands: %s\n", formatProjectCommandsStatus(m.projectCtx))
-	fmt.Fprintf(&b, "Project Skills: %s\n", formatProjectSkillsStatus(m.projectCtx))
-	fmt.Fprintf(&b, "Iteration: %d / %d\n", m.iteration, m.maxIterations)
-	fmt.Fprintf(&b, "Context tokens: ~%d / %d (~%.1f%%)\n", tokens, budget, float64(tokens)*100.0/float64(budget))
-	b.WriteString(m.cache.statusLine() + "\n")
-	fmt.Fprintf(&b, "Messages in history: %d\n", len(m.messages))
-	b.WriteString(formatMemoryStatus() + "\n")
+	b.WriteString(trf(lang, msgStatusWebSearch, webProvider) + "\n")
+	b.WriteString(trf(lang, msgStatusProjectRules, formatProjectRulesStatusLang(m.projectCtx, lang)) + "\n")
+	b.WriteString(trf(lang, msgStatusProjectCommands, formatProjectCommandsStatusLang(m.projectCtx, lang)) + "\n")
+	b.WriteString(trf(lang, msgStatusProjectSkills, formatProjectSkillsStatusLang(m.projectCtx, lang)) + "\n")
+	b.WriteString(trf(lang, msgStatusIteration, m.iteration, m.maxIterations) + "\n")
+	b.WriteString(trf(lang, msgStatusContextTokens, tokens, budget, float64(tokens)*100.0/float64(budget)) + "\n")
+	b.WriteString(m.cache.statusLineLang(lang) + "\n")
+	b.WriteString(trf(lang, msgStatusMessagesHistory, len(m.messages)) + "\n")
+	b.WriteString(formatMemoryStatusLang(lang) + "\n")
 	if m.registry != nil {
 		tList := m.registry.OpenAITools()
 		var names []string
@@ -1811,18 +1822,19 @@ func (m *uiModel) formatStatus() string {
 				}
 			}
 		}
-		fmt.Fprintf(&b, "Active tools (%d): %s", len(names), strings.Join(names, ", "))
+		b.WriteString(trf(lang, msgStatusActiveTools, len(names), strings.Join(names, ", ")))
 	}
 	return b.String()
 }
 
 func (m *uiModel) formatTools() string {
+	lang := m.activeLang()
 	if m.registry == nil {
-		return "No tools registered."
+		return tr(lang, msgToolsNone)
 	}
 	tList := m.registry.OpenAITools()
 	var b strings.Builder
-	b.WriteString("=== Registered Tools ===\n")
+	b.WriteString(tr(lang, msgToolsTitle) + "\n")
 	for i, t := range tList {
 		fn, ok := t["function"].(map[string]any)
 		if !ok {
@@ -1830,9 +1842,9 @@ func (m *uiModel) formatTools() string {
 		}
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
-		approvalStr := "approval required"
+		approvalStr := tr(lang, msgToolsApprovalRequired)
 		if !m.registry.RequiresApproval(name) {
-			approvalStr = "read-only (no approval)"
+			approvalStr = tr(lang, msgToolsReadOnly)
 		}
 		fmt.Fprintf(&b, "• %s [%s]\n  %s", name, approvalStr, desc)
 		if i < len(tList)-1 {
@@ -1840,7 +1852,7 @@ func (m *uiModel) formatTools() string {
 		}
 	}
 	if m.registry != nil && m.registry.IsREAEnabled() {
-		b.WriteString("\n\n• REA Reverse Engineering tools are active via mcp_call(command: \"rea\", tool: \"<name>\")")
+		b.WriteString("\n\n" + tr(lang, msgToolsREAActive))
 	}
 	return b.String()
 }
@@ -2037,7 +2049,8 @@ func main() {
 	}
 	ttyOut := newSyncTTYWriter(os.Stdout)
 	inline := inlineModeEnabled(os.Args[1:], os.Getenv)
-	model := initialModel(reg, client, autoMode)
+	lang := resolveUILang(os.Args[1:], os.Getenv)
+	model := initialModelWithLang(reg, client, lang, autoMode)
 	model.ttyWriter = ttyOut
 	model.setKeySource(keySource)
 	model.setInlineMode(inline)

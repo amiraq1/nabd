@@ -679,64 +679,72 @@ func buildProjectSkillMessage(skill loadedProjectSkill, cleanArgs string) Messag
 }
 
 func formatProjectSkillsStatus(snap projectContextSnapshot) string {
+	return formatProjectSkillsStatusLang(snap, langEN)
+}
+
+func formatProjectSkillsStatusLang(snap projectContextSnapshot, lang uiLang) string {
 	if snap.ConfigError != "" {
-		return "disabled (" + snap.ConfigError + ")"
+		return trf(lang, msgProjDisabledConfig, snap.ConfigError)
 	}
 	if snap.Disabled {
-		return "disabled via " + ProjectRulesDisableEnv + "=1"
+		return trf(lang, msgProjDisabledEnv, ProjectRulesDisableEnv)
 	}
 	if !projectSkillsPlatformSupported {
-		return "unavailable (atomic no-follow unsupported on this platform)"
+		return tr(lang, msgProjSkillsUnavailable)
 	}
 	if snap.SkillsError != "" {
-		return "error (" + snap.SkillsError + ")"
+		return trf(lang, msgProjError, snap.SkillsError)
 	}
 	if len(snap.Skills) == 0 && !snap.SkillsIncomplete && snap.SkillsSkippedCount == 0 {
-		return "none"
+		return tr(lang, msgProjNone)
 	}
 	var parts []string
-	parts = append(parts, fmt.Sprintf("%d indexed", len(snap.Skills)))
+	parts = append(parts, trf(lang, msgProjIndexed, len(snap.Skills)))
 	if snap.SkillsIncomplete {
-		parts = append(parts, "incomplete scan")
+		parts = append(parts, tr(lang, msgProjIncomplete))
 	}
 	if snap.SkillsSkippedCount > 0 {
 		if len(snap.SkillsSkipReasons) > 0 {
-			parts = append(parts, fmt.Sprintf("%d skipped (%s)", snap.SkillsSkippedCount, strings.Join(snap.SkillsSkipReasons, "; ")))
+			parts = append(parts, trf(lang, msgProjSkippedWithReason, snap.SkillsSkippedCount, strings.Join(snap.SkillsSkipReasons, "; ")))
 		} else {
-			parts = append(parts, fmt.Sprintf("%d skipped", snap.SkillsSkippedCount))
+			parts = append(parts, trf(lang, msgProjSkipped, snap.SkillsSkippedCount))
 		}
 	}
 	return strings.Join(parts, ", ")
 }
 
 func formatProjectSkillsList(snap projectContextSnapshot, width int) string {
+	return formatProjectSkillsListLang(snap, width, langEN)
+}
+
+func formatProjectSkillsListLang(snap projectContextSnapshot, width int, lang uiLang) string {
 	if snap.ConfigError != "" {
-		return "Project skills configuration error (failing closed): " + snap.ConfigError
+		return trf(lang, msgSkillsConfigError, snap.ConfigError)
 	}
 	if snap.Disabled {
-		return "Project skills are disabled via " + ProjectRulesDisableEnv + "=1."
+		return trf(lang, msgSkillsDisabled, ProjectRulesDisableEnv)
 	}
 	if !projectSkillsPlatformSupported {
-		return "Project skills are unavailable on this platform (atomic no-follow traversal unsupported)."
+		return tr(lang, msgSkillsUnavailable)
 	}
 	if snap.SkillsError != "" {
-		return "Project skills error: " + snap.SkillsError
+		return trf(lang, msgSkillsError, snap.SkillsError)
 	}
 	if len(snap.Skills) == 0 {
 		if snap.SkillsIncomplete || snap.SkillsSkippedCount > 0 {
 			var parts []string
 			if snap.SkillsIncomplete {
-				parts = append(parts, "incomplete scan")
+				parts = append(parts, tr(lang, msgSkillsScanIncomplete))
 			}
 			if snap.SkillsSkippedCount > 0 {
-				parts = append(parts, fmt.Sprintf("%d skipped", snap.SkillsSkippedCount))
+				parts = append(parts, trf(lang, msgSkillsSkippedNote, snap.SkillsSkippedCount))
 			}
 			if len(snap.SkillsSkipReasons) > 0 {
 				parts = append(parts, strings.Join(snap.SkillsSkipReasons, "; "))
 			}
-			return "No valid project skills loaded (" + strings.Join(parts, "; ") + ")."
+			return trf(lang, msgSkillsNoneNotes, strings.Join(parts, "; "))
 		}
-		return "No project skills found in .agents/skills/<name>/SKILL.md."
+		return tr(lang, msgSkillsNone)
 	}
 
 	avail := width - 3 // Role "local" prepends "│  " (3 columns)
@@ -749,9 +757,9 @@ func formatProjectSkillsList(snap projectContextSnapshot, width int) string {
 
 	var b strings.Builder
 	if avail >= 42 {
-		b.WriteString("Project Skills (.agents/skills/<name>/SKILL.md):")
+		b.WriteString(tr(lang, msgSkillsHeaderLong))
 	} else {
-		fmt.Fprintf(&b, "Project Skills (%d):", len(snap.Skills))
+		b.WriteString(trf(lang, msgSkillsHeaderShort, len(snap.Skills)))
 	}
 
 	for _, sk := range snap.Skills {
@@ -769,19 +777,19 @@ func formatProjectSkillsList(snap projectContextSnapshot, width int) string {
 		}
 	}
 
-	b.WriteString("\nUse /skill <name> [args]")
+	b.WriteString("\n" + tr(lang, msgSkillsUseHint))
 	if snap.SkillsTruncated || snap.SkillsIncomplete || snap.SkillsSkippedCount > 0 {
 		var notes []string
 		if snap.SkillsTruncated {
-			notes = append(notes, fmt.Sprintf("limit %d reached", projectSkillMaxCount))
+			notes = append(notes, trf(lang, msgSkillsLimitReached, projectSkillMaxCount))
 		}
 		if snap.SkillsIncomplete {
-			notes = append(notes, "scan incomplete")
+			notes = append(notes, tr(lang, msgSkillsScanIncomplete))
 		}
 		if snap.SkillsSkippedCount > 0 {
-			notes = append(notes, fmt.Sprintf("%d skipped", snap.SkillsSkippedCount))
+			notes = append(notes, trf(lang, msgSkillsSkippedNote, snap.SkillsSkippedCount))
 		}
-		fmt.Fprintf(&b, "\nNote: %s (uninspected entries are not counted).", strings.Join(notes, ", "))
+		b.WriteString("\n" + trf(lang, msgSkillsNoteLine, strings.Join(notes, ", ")))
 	}
 	return b.String()
 }
@@ -792,7 +800,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Usage: /skill <name> [args] (use /skills to list available skills)",
+			Content: m.t(msgSkillUsage),
 		})
 		m.refresh()
 		return m, nil
@@ -802,7 +810,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Project skills configuration error (failing closed): " + m.projectCtx.ConfigError,
+			Content: m.tf(msgSkillsConfigError, m.projectCtx.ConfigError),
 		})
 		m.refresh()
 		return m, nil
@@ -811,7 +819,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Project skills are disabled via " + ProjectRulesDisableEnv + "=1.",
+			Content: m.tf(msgSkillsDisabled, ProjectRulesDisableEnv),
 		})
 		m.refresh()
 		return m, nil
@@ -828,7 +836,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Project skill error: invalid skill name %q (must match ^[a-z0-9][a-z0-9-]{0,63}$)", sanitizeSingleLineDisplay(skillName)),
+			Content: m.tf(msgSkillInvalidName, sanitizeSingleLineDisplay(skillName)),
 		})
 		m.refresh()
 		return m, nil
@@ -839,7 +847,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Project skill error: " + sanitizeForDisplay(err.Error()),
+			Content: m.tf(msgSkillError, sanitizeForDisplay(err.Error())),
 		})
 		m.refresh()
 		return m, nil
@@ -854,7 +862,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 		m.clearInput()
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: "Project skill error: " + sanitizeForDisplay(err.Error()),
+			Content: m.tf(msgSkillError, sanitizeForDisplay(err.Error())),
 		})
 		m.refresh()
 		return m, nil
@@ -869,7 +877,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	m.messages = append(m.messages,
 		Message{
 			Role:    "local",
-			Content: fmt.Sprintf("Loaded project skill /skill %s (source: %s, %d bytes, sha256:%s; untrusted repository content)", loaded.Name, loaded.SourcePath, loaded.SizeBytes, shortHash),
+			Content: m.tf(msgSkillLoadedNotice, loaded.Name, loaded.SourcePath, loaded.SizeBytes, shortHash),
 		},
 		buildProjectSkillMessage(loaded, cleanArgs),
 	)
@@ -879,7 +887,7 @@ func (m uiModel) handleSkillCommand(rawArgs string) (tea.Model, tea.Cmd) {
 	m.iteration = 0
 	m.callCounts = make(map[string]int)
 	m.startTurnTimer()
-	m.status = "Thinking..."
+	m.status = m.t(msgStatusThinking)
 	m.refresh()
 	return m.startLLM()
 }
