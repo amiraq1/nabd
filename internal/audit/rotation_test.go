@@ -635,7 +635,12 @@ func TestRotationCrashRecoveryAndFailureInjection(t *testing.T) {
 				name: "syncFile_fails_on_active_append",
 				arm: func(l *Log, fail *bool) {
 					l.syncFile = func(f *os.File) error {
-						if *fail && f.Name() == fileName {
+						// Unix handles carry the .nabd-relative name while Windows
+						// handles carry an absolute path, so match both forms. On
+						// Windows the rotation seal handle shares this name, and a
+						// failing fsync there is the same fail-closed guarantee.
+						name := filepath.ToSlash(f.Name())
+						if *fail && (name == fileName || strings.HasSuffix(name, "/"+fileName)) {
 							return errors.New("injected fsync error")
 						}
 						return f.Sync()
