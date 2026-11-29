@@ -47,7 +47,7 @@ var (
 // clipboardResult holds metadata about a successful clipboard operation.
 // It explicitly never holds the copied text content itself.
 type clipboardResult struct {
-	Method      string // e.g. "wl-copy", "clip.exe", "termux-clipboard-set", "pbcopy", "OSC 52"
+	Method      string // e.g. "wl-copy", "Win32 CF_UNICODETEXT", "clip.exe", "termux-clipboard-set", "pbcopy", "OSC 52"
 	Bytes       int    // size of original text copied
 	Unconfirmed bool   // true for OSC 52 where terminal delivery cannot be confirmed
 	RemoteSSH   bool   // true if local tool executed inside an SSH session
@@ -335,12 +335,24 @@ func buildClipboardEnvFrom(env systemEnv, environ []string) []string {
 	return out
 }
 
+// normalizeWindowsCRLF converts LF line endings to CRLF without doubling existing CRLFs.
+func normalizeWindowsCRLF(text string) string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.ReplaceAll(normalized, "\n", "\r\n")
+}
+
+// encodeWindowsClipboardUTF16Z encodes UTF-8 text as CRLF-normalized UTF-16LE code units
+// with a trailing NUL terminator (without BOM) for Win32 CF_UNICODETEXT.
+func encodeWindowsClipboardUTF16Z(text string) []uint16 {
+	units := utf16.Encode([]rune(normalizeWindowsCRLF(text)))
+	out := make([]uint16, len(units)+1)
+	copy(out, units)
+	return out
+}
+
 // encodeWindowsClipboardBytes encodes UTF-8 text as UTF-16LE with BOM and CRLF line endings for clip.exe.
 func encodeWindowsClipboardBytes(text string) []byte {
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\n", "\r\n")
-
-	units := utf16.Encode([]rune(normalized))
+	units := utf16.Encode([]rune(normalizeWindowsCRLF(text)))
 	out := make([]byte, 2+len(units)*2)
 	out[0] = 0xFF
 	out[1] = 0xFE
@@ -548,8 +560,22 @@ func copyToClipboard(ctx context.Context, text string, env systemEnv, runCmd cmd
 
 	// 4. Windows
 	if env.goos == "windows" {
-		if res, ok := tryLocal("clip.exe"); ok {
-			return res, nil
+		if runCmd != nil {
+			if res, ok := tryLocal("clip.exe"); ok {
+				return res, nil
+			}
+		} else if totalCtx.Err() == nil {
+			if err := writeWindowsClipboardUnicode(totalCtx, text); err == nil {
+				return clipboardResult{
+					Method:      "Win32 CF_UNICODETEXT",
+					Bytes:       len(text),
+					Unconfirmed: false,
+					RemoteSSH:   env.isSSH,
+				}, nil
+			} else {
+				lastLocalTool = "Win32 CF_UNICODETEXT"
+				lastLocalErr = err
+			}
 		}
 	}
 

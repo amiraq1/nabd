@@ -575,6 +575,69 @@ func TestClipboardWindowsUTF16LEBytes(t *testing.T) {
 	}
 }
 
+func TestEncodeWindowsClipboardUTF16Z(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty_string_has_single_nul",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "arabic_with_diacritics",
+			in:   "مرحباً بالعالم",
+			want: "مرحباً بالعالم",
+		},
+		{
+			name: "mixed_arabic_ascii_and_surrogate_pair_emoji",
+			in:   "الدالة foo(123) تعمل 🚀\nالسطر الثاني\r\nالسطر الثالث",
+			want: "الدالة foo(123) تعمل 🚀\r\nالسطر الثاني\r\nالسطر الثالث",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			units := encodeWindowsClipboardUTF16Z(tc.in)
+			if len(units) == 0 {
+				t.Fatal("expected at least trailing NUL unit")
+			}
+			if units[0] == 0xFEFF {
+				t.Fatal("expected no UTF-16 BOM in CF_UNICODETEXT payload")
+			}
+			if units[len(units)-1] != 0 {
+				t.Fatalf("expected trailing NUL terminator, got %#x", units[len(units)-1])
+			}
+			for i, u := range units[:len(units)-1] {
+				if u == 0 {
+					t.Fatalf("unexpected embedded NUL at index %d", i)
+				}
+			}
+
+			decoded := string(utf16.Decode(units[:len(units)-1]))
+			if decoded != tc.want {
+				t.Fatalf("decoded mismatch:\ngot:  %q\nwant: %q", decoded, tc.want)
+			}
+
+			if tc.name == "mixed_arabic_ascii_and_surrogate_pair_emoji" {
+				// Verify surrogate pair for U+1F680 (🚀): 0xD83D 0xDE80
+				foundSurrogate := false
+				for i := 0; i+1 < len(units)-1; i++ {
+					if units[i] == 0xD83D && units[i+1] == 0xDE80 {
+						foundSurrogate = true
+						break
+					}
+				}
+				if !foundSurrogate {
+					t.Fatalf("expected UTF-16 surrogate pair 0xD83D 0xDE80 for rocket emoji in %x", units)
+				}
+			}
+		})
+	}
+}
+
 func TestCopyCommandParsingAndRouting(t *testing.T) {
 	dir := t.TempDir()
 	reg, err := tools.NewRegistry(dir, nil)
