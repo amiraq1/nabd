@@ -69,6 +69,7 @@ type slashPalette struct {
 	filtered        []slashCommand
 	dismissedInput  string // input text when user explicitly pressed Esc
 	projectCommands []slashCommand
+	lang            uiLang
 }
 
 func (p *slashPalette) setProjectCommands(cmds []slashCommand) {
@@ -221,6 +222,14 @@ func (p *slashPalette) selectedCommand() *slashCommand {
 // It displays up to maxRows visible items (scrolled if needed), formatted descriptions,
 // and a bottom hint bar inside a rounded border matching the composer's width.
 func renderSlashPalette(p *slashPalette, width int, maxRows int) string {
+	lang := langEN
+	if p != nil && p.lang != "" {
+		lang = p.lang
+	}
+	return renderSlashPaletteLang(p, width, maxRows, lang)
+}
+
+func renderSlashPaletteLang(p *slashPalette, width int, maxRows int, lang uiLang) string {
 	if !p.open || len(p.filtered) == 0 {
 		return ""
 	}
@@ -265,11 +274,11 @@ func renderSlashPalette(p *slashPalette, width int, maxRows int) string {
 		var descStyled string
 
 		if isSelected {
-			prefix = slashSelectedPrefixStyle.Render(symPrompt + " ")
-			nameStyled = slashSelectedNameStyle.Render(cmdName)
+			prefix = renderStyledSpan(slashSelectedPrefixStyle, activePromptGlyph()+" ")
+			nameStyled = renderStyledSpan(slashSelectedNameStyle, cmdName)
 		} else {
 			prefix = "  "
-			nameStyled = slashNormalNameStyle.Render(cmdName)
+			nameStyled = renderStyledSpan(slashNormalNameStyle, cmdName)
 		}
 
 		// Calculate spacing to align description
@@ -282,52 +291,45 @@ func renderSlashPalette(p *slashPalette, width int, maxRows int) string {
 		availDesc := innerAvail - usedWidth
 
 		if width >= 45 && availDesc > 5 {
-			desc := cmd.Description
+			desc := slashCommandDescription(cmd, lang)
 			if cmd.IsProject {
-				desc = "[project] " + desc
+				desc = tr(lang, msgSlashProjectPrefix) + desc
 			}
-			desc = sanitizeForDisplay(desc)
-			if lipgloss.Width(desc) > availDesc {
-				desc = truncateEnd(desc, availDesc)
-			}
+			descStyle := slashNormalDescStyle
 			if isSelected {
-				descStyled = slashSelectedDescStyle.Render(desc)
-			} else {
-				descStyled = slashNormalDescStyle.Render(desc)
+				descStyle = slashSelectedDescStyle
 			}
+			descStyled = renderDisplayLine(desc, descStyle, true, availDesc, true)
 			lines = append(lines, prefix+nameStyled+gapStr+descStyled)
 		} else if innerAvail >= 2+nameVisualWidth {
 			// Width < 45 or not enough room for description: render command name alone
 			lines = append(lines, prefix+nameStyled)
 		} else {
 			// Extremely narrow terminal: truncate command name if necessary
-			lines = append(lines, prefix+truncateEnd(cmdName, max(3, innerAvail-2)))
+			lines = append(lines, prefix+truncateEndWithEllipsis(cmdName, max(3, innerAvail-2)))
 		}
 	}
 
 	// Hint line at bottom inside the frame
 	var hintText string
-	isASCII := (symDivider == glyphDividerASCII)
+	isASCII := isASCIIMode()
 	if width >= 55 {
 		if isASCII {
-			hintText = "Up/Down select · Tab complete · Enter run · Esc close"
+			hintText = tr(lang, msgSlashHintWideASCII)
 		} else {
-			hintText = "↑/↓ select · Tab complete · Enter run · Esc close"
+			hintText = tr(lang, msgSlashHintWide)
 		}
 	} else {
 		if isASCII {
-			hintText = "Up/Down · Tab · Enter · Esc"
+			hintText = tr(lang, msgSlashHintShortASCII)
 		} else {
-			hintText = "↑↓ · Tab · Enter · Esc"
+			hintText = tr(lang, msgSlashHintShort)
 		}
 	}
 
-	hintAvail := innerAvail - 2
-	if lipgloss.Width(hintText) > hintAvail {
-		hintText = truncateEnd(hintText, hintAvail)
-	}
-	lines = append(lines, slashHintStyle.Render("  "+hintText))
+	hintAvail := max(1, innerAvail-2)
+	lines = append(lines, "  "+renderDisplayLine(hintText, slashHintStyle, true, hintAvail, true))
 
 	content := strings.Join(lines, "\n")
-	return slashBoxStyle.Width(boxWidth).Render(content)
+	return renderStyledBox(slashBoxStyle, boxWidth, content)
 }

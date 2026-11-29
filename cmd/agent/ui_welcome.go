@@ -96,23 +96,25 @@ func truncateWelcomeWorkspace(wsSafe, wsBase string, maxLen int) string {
 
 func welcomeSandboxLabel(m *uiModel, short bool) string {
 	proven := m != nil && m.sandboxProven
+	lang := m.activeLang()
 	if short {
 		if proven {
-			return "SB: Proven"
+			return tr(lang, msgWelcomeSandboxOnShort)
 		}
-		return "SB: Off"
+		return tr(lang, msgWelcomeSandboxOffShort)
 	}
 	if proven {
-		return "Sandbox: Proven"
+		return tr(lang, msgWelcomeSandboxOn)
 	}
-	return "Sandbox: Off"
+	return tr(lang, msgWelcomeSandboxOff)
 }
 
 func renderWelcomeSandbox(m *uiModel, label string) string {
+	style := welcomeSandboxOffStyle
 	if m != nil && m.sandboxProven {
-		return renderWelcomeSpan(welcomeSandboxOnStyle, label)
+		style = welcomeSandboxOnStyle
 	}
-	return renderWelcomeSpan(welcomeSandboxOffStyle, label)
+	return renderDisplayLine(label, style, true, lipgloss.Width(label)+8, true)
 }
 
 func welcomePulseLine(wide bool, ascii bool, maxW int) string {
@@ -344,11 +346,11 @@ func welcomeScreenLines(m *uiModel, width, height int, compactInline bool) []str
 			lines = append(lines, welcomeWideMetaLine(m, metaCap, wideSep))
 			var wideHint string
 			if ascii {
-				wideHint = "Type / for commands | /status | /auto | /help"
+				wideHint = tr(m.activeLang(), msgWelcomeWideHintASCII)
 			} else {
-				wideHint = "Type / for commands · /status · /auto · /help"
+				wideHint = tr(m.activeLang(), msgWelcomeWideHint)
 			}
-			lines = append(lines, renderWelcomeSpan(welcomeHintStyle, truncateWelcomeEnd(wideHint, metaCap)))
+			lines = append(lines, renderDisplayLine(wideHint, welcomeHintStyle, true, metaCap, true))
 			return lines
 		}
 	}
@@ -400,11 +402,11 @@ func welcomeScreenLines(m *uiModel, width, height int, compactInline bool) []str
 		return []string{titleLine, pulseLine, userLine, sbRendered}
 	}
 
-	hintText := "Type / · /status · /auto · /help"
+	hintText := tr(m.activeLang(), msgWelcomeCompactHint)
 	if ascii {
-		hintText = "Type / | /status | /auto | /help"
+		hintText = tr(m.activeLang(), msgWelcomeCompactHintASCII)
 	}
-	hintLine := renderWelcomeSpan(welcomeHintStyle, truncateWelcomeEnd(hintText, maxLineW))
+	hintLine := renderDisplayLine(hintText, welcomeHintStyle, true, maxLineW, true)
 
 	if !compactInline && height >= 7 {
 		return []string{titleLine, pulseLine, "", userLine, sbRendered, hintLine}

@@ -424,42 +424,42 @@ func expandProjectCommand(cmd projectCommand, rawArgs string) (string, error) {
 	return header + body, nil
 }
 
-func formatProjectRulesStatus(snap projectContextSnapshot) string {
+func formatProjectRulesStatusLang(snap projectContextSnapshot, lang uiLang) string {
 	if snap.ConfigError != "" {
-		return "disabled (" + snap.ConfigError + ")"
+		return trf(lang, msgProjDisabledConfig, snap.ConfigError)
 	}
 	if snap.Disabled {
-		return "disabled via " + ProjectRulesDisableEnv + "=1"
+		return trf(lang, msgProjDisabledEnv, ProjectRulesDisableEnv)
 	}
 	if snap.RulesError != "" {
-		return "rejected (" + snap.RulesError + ")"
+		return trf(lang, msgProjRejected, snap.RulesError)
 	}
 	if snap.HasRules() {
-		return fmt.Sprintf("%s (%d bytes)", snap.RulesFile, snap.RulesSize)
+		return trf(lang, msgProjRulesBytes, snap.RulesFile, snap.RulesSize)
 	}
-	return "none"
+	return tr(lang, msgProjNone)
 }
 
-func formatProjectCommandsStatus(snap projectContextSnapshot) string {
+func formatProjectCommandsStatusLang(snap projectContextSnapshot, lang uiLang) string {
 	if snap.Disabled {
-		return "disabled via " + ProjectRulesDisableEnv + "=1"
+		return trf(lang, msgProjDisabledEnv, ProjectRulesDisableEnv)
 	}
 	if snap.CommandsError != "" {
-		return "error (" + snap.CommandsError + ")"
+		return trf(lang, msgProjError, snap.CommandsError)
 	}
 	if len(snap.Commands) == 0 && !snap.CommandsIncomplete && snap.SkippedCount == 0 {
-		return "none"
+		return tr(lang, msgProjNone)
 	}
 	var parts []string
-	parts = append(parts, fmt.Sprintf("%d loaded", len(snap.Commands)))
+	parts = append(parts, trf(lang, msgProjLoaded, len(snap.Commands)))
 	if snap.CommandsIncomplete {
-		parts = append(parts, "incomplete scan")
+		parts = append(parts, tr(lang, msgProjIncomplete))
 	}
 	if snap.SkippedCount > 0 {
 		if len(snap.SkipReasons) > 0 {
-			parts = append(parts, fmt.Sprintf("%d skipped (%s)", snap.SkippedCount, strings.Join(snap.SkipReasons, "; ")))
+			parts = append(parts, trf(lang, msgProjSkippedWithReason, snap.SkippedCount, strings.Join(snap.SkipReasons, "; ")))
 		} else {
-			parts = append(parts, fmt.Sprintf("%d skipped", snap.SkippedCount))
+			parts = append(parts, trf(lang, msgProjSkipped, snap.SkippedCount))
 		}
 	}
 	return strings.Join(parts, ", ")

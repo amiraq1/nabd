@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -115,17 +114,18 @@ func renderInlineWelcomeBanner(m *uiModel, width int) string {
 }
 
 func renderInlineSessionCleared(width int) string {
+	return renderInlineSessionClearedLang(width, langEN)
+}
+
+func renderInlineSessionClearedLang(width int, lang uiLang) string {
 	if width <= 0 {
 		width = 80
 	}
-	label := "─── Session cleared ───"
+	label := tr(lang, msgSessionCleared)
 	if isASCIIMode() {
-		label = "--- Session cleared ---"
+		label = tr(lang, msgSessionClearedASCII)
 	}
-	if lipgloss.Width(label) > width {
-		label = truncateEndWithEllipsis(label, width)
-	}
-	return renderStyledSpan(toolHintStyle, label)
+	return renderDisplayLine(label, toolHintStyle, true, width, true)
 }
 
 func renderAssistantInlineMessage(msg Message, width int) string {
@@ -227,9 +227,75 @@ func (m *uiModel) queueInlineExpandedTool(idx int) {
 	m.pendingInlinePrints = append(m.pendingInlinePrints, renderExpandedToolMessage(msg, toolName, m.renderWidth(), false))
 }
 
+func (m *uiModel) renderApprovalPrompt(toolName string, width int) string {
+	text := m.tf(msgApprovalPrompt, sanitizeForDisplay(toolName))
+	if m.activeLang() == langEN {
+		return wrapIndented("", "", renderStyledSpan(approvalPromptStyle, text), width)
+	}
+	return renderDisplayLine(text, approvalPromptStyle, true, width, false)
+}
+
+func (m *uiModel) renderDisclosurePrompt(width int) string {
+	text := m.t(msgDisclosurePrompt)
+	if m.activeLang() == langEN {
+		return wrapIndented("", "", renderStyledSpan(approvalPromptStyle, text), width)
+	}
+	return renderDisplayLine(text, approvalPromptStyle, true, width, false)
+}
+
+func (m *uiModel) renderDisclosureAlertBox(width int, warnings []string) string {
+	warnWidth := max(10, width-2)
+	header := m.t(msgDisclosureAlertHeader)
+	if m.activeLang() == langAR && isASCIIMode() {
+		header = "[!]  تنبيه إرشادي: احتمال وجود بيانات اعتماد في ناتج الأداة!"
+	}
+	// Box uses 2 border cols + Padding(0, 1) = 4 horizontal frame cells.
+	innerAvail := max(1, warnWidth-4)
+	headerRendered := renderDisplayLine(header, lipgloss.Style{}, false, innerAvail, false)
+	body := headerRendered + "\n" + strings.Join(warnings, "\n")
+	return renderStyledBox(advisoryAlertBoxStyle, warnWidth, body)
+}
+
+func (m *uiModel) renderComposerInputView(boxWidth int) string {
+	if m.textArea.Value() != "" {
+		return m.textArea.View()
+	}
+	if m.textInput.Value() != "" {
+		return m.textInput.View()
+	}
+	if m.activeLang() != langAR {
+		return m.textArea.View()
+	}
+
+	promptStr := activePromptGlyph() + " "
+	promptRendered := renderStyledSpan(m.textArea.FocusedStyle.Prompt, promptStr)
+	promptW := lipgloss.Width(promptStr)
+	contentW := boxWidth
+	if w := m.textArea.Width(); w > 0 && w < contentW {
+		contentW = w
+	}
+	avail := max(1, contentW-promptW)
+
+	phText := m.t(msgPlaceholderArea)
+	if lipgloss.Width(phText) > avail {
+		phText = m.t(msgPlaceholderAreaShort)
+	}
+	phRendered := renderDisplayLine(phText, m.textArea.FocusedStyle.Placeholder, true, avail, true)
+
+	var b strings.Builder
+	b.WriteString(promptRendered)
+	b.WriteString(phRendered)
+	h := max(1, m.textArea.Height())
+	for i := 1; i < h; i++ {
+		b.WriteByte('\n')
+		b.WriteString(promptRendered)
+	}
+	return b.String()
+}
+
 func (m *uiModel) inlineApprovalParts(width int) (prompt string, bodyLines []string, footer string) {
 	tc := m.pendingTools[0]
-	prompt = wrapIndented("", "", approvalPromptStyle.Render(fmt.Sprintf("Approve %s? [Y/N]", sanitizeForDisplay(tc.Function.Name))), width)
+	prompt = m.renderApprovalPrompt(tc.Function.Name, width)
 	if m.approval.Summary != "" {
 		wrapped := wrapVisualWidth(renderApprovalSummary(m.approval.Summary, width), width)
 		bodyLines = strings.Split(wrapped, "\n")
@@ -249,7 +315,7 @@ func (m *uiModel) queueInlineApprovalOverflowPreview(tc ToolCall) {
 		return
 	}
 	m.collectInlineMessages()
-	header := renderStyledSpan(approvalPromptStyle, fmt.Sprintf("Approval Preview (%s):", sanitizeSingleLineDisplay(tc.Function.Name)))
+	header := renderDisplayLine(m.tf(msgApprovalOverflowHeader, sanitizeSingleLineDisplay(tc.Function.Name)), approvalPromptStyle, true, width, false)
 	m.pendingInlinePrints = append(m.pendingInlinePrints, header+"\n"+strings.Join(bodyLines, "\n"))
 	m.approvalOverflowPrinted = true
 }
@@ -278,12 +344,10 @@ func (m *uiModel) inlineDisclosureOverhead(width int) int {
 	}
 	overhead := 0
 	if warnings := advisorySecretWarnings(m.pendingDisclosure.Content); len(warnings) > 0 {
-		warnWidth := max(10, width-2)
-		alert := activeBoxStyle(advisoryAlertBoxStyle).Width(warnWidth).Render("⚠️  ADVISORY WARNING: Potential credentials detected in tool output!\n" + strings.Join(warnings, "\n"))
+		alert := m.renderDisclosureAlertBox(width, warnings)
 		overhead += strings.Count(alert, "\n") + 1
 	}
-	prompt := approvalPromptStyle.Render("Send the displayed tool output to the model? [Y/N]")
-	wrappedPrompt := wrapIndented("", "", prompt, width)
+	wrappedPrompt := m.renderDisclosurePrompt(width)
 	overhead += strings.Count(wrappedPrompt, "\n") + 1
 	footer := renderFooter(m, width)
 	overhead += strings.Count(footer, "\n") + 1
@@ -310,12 +374,9 @@ func (m *uiModel) inlineView() string {
 	if m.pendingDisclosure != nil {
 		b.WriteString(m.viewport.View() + "\n")
 		if warnings := advisorySecretWarnings(m.pendingDisclosure.Content); len(warnings) > 0 {
-			warnWidth := max(10, width-2)
-			alert := activeBoxStyle(advisoryAlertBoxStyle).Width(warnWidth).Render("⚠️  ADVISORY WARNING: Potential credentials detected in tool output!\n" + strings.Join(warnings, "\n"))
-			b.WriteString(alert + "\n")
+			b.WriteString(m.renderDisclosureAlertBox(width, warnings) + "\n")
 		}
-		prompt := approvalPromptStyle.Render("Send the displayed tool output to the model? [Y/N]")
-		b.WriteString(wrapIndented("", "", prompt, width) + "\n")
+		b.WriteString(m.renderDisclosurePrompt(width) + "\n")
 		b.WriteString(renderFooter(m, width))
 		return b.String()
 	}
@@ -326,11 +387,7 @@ func (m *uiModel) inlineView() string {
 		b.WriteString(prompt + "\n")
 		if len(bodyLines) > 0 {
 			if m.termHeight > 0 && promptH+len(bodyLines)+footerH > m.termHeight {
-				noticeText := "(Full preview printed above; scroll up to review)"
-				if lipgloss.Width(noticeText) > width {
-					noticeText = truncateEndWithEllipsis(noticeText, width)
-				}
-				notice := renderStyledSpan(toolHintStyle, noticeText)
+				notice := renderDisplayLine(m.t(msgApprovalOverflowNotice), toolHintStyle, true, width, true)
 				avail := m.termHeight - (promptH + footerH + 1)
 				if avail > 0 {
 					start := len(bodyLines) - avail
@@ -350,17 +407,12 @@ func (m *uiModel) inlineView() string {
 		return b.String()
 	}
 
-	var inputView string
-	if m.textArea.Value() != "" || m.textInput.Value() == "" {
-		inputView = m.textArea.View()
-	} else {
-		inputView = m.textInput.View()
-	}
 	boxWidth := max(10, width-2)
+	inputView := m.renderComposerInputView(boxWidth)
 	if m.palette.open {
 		b.WriteString(renderSlashPalette(&m.palette, width, m.maxPaletteRows()) + "\n")
 	}
-	b.WriteString(activeBoxStyle(composerBoxStyle).Width(boxWidth).Render(inputView) + "\n")
+	b.WriteString(renderStyledBox(composerBoxStyle, boxWidth, inputView) + "\n")
 	b.WriteString(renderFooter(m, width))
 	return b.String()
 }

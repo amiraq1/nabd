@@ -1267,3 +1267,113 @@ func splitByVisualWidthClusters(s string, maxWidth int) []string {
 	}
 	return chunks
 }
+
+type styledSpanSpec struct {
+	text       string
+	style      lipgloss.Style
+	hasStyle   bool
+	protectLTR bool
+}
+
+// renderDisplayLine renders a logical UI string through sanitizeForDisplay and, when
+// arabicReshapeEnabled() is active and the text contains Arabic/RTL runes, applies
+// single-pass Arabic shaping and practical line-level BiDi reordering within maxWidth.
+// When singleLineTruncate is true, text exceeding maxWidth is truncated with the active
+// ellipsis glyph before shaping/reordering so it fits cleanly on one line.
+func renderDisplayLine(text string, style lipgloss.Style, hasStyle bool, maxWidth int, singleLineTruncate bool) string {
+	clean := sanitizeForDisplay(text)
+	if singleLineTruncate {
+		clean = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(clean)
+	}
+	if !arabicReshapeEnabled() || !needsArabicDisplay(clean) {
+		if singleLineTruncate && maxWidth > 0 && lipgloss.Width(clean) > maxWidth {
+			clean = truncateEndWithEllipsis(clean, maxWidth)
+		}
+		styled := clean
+		if hasStyle {
+			styled = renderStyledSpan(style, clean)
+		}
+		if !singleLineTruncate && maxWidth > 0 {
+			return wrapIndented("", "", styled, maxWidth)
+		}
+		return styled
+	}
+
+	clean = expandDisplayTabs(clean)
+	avail := maxWidth
+	if avail <= 0 {
+		avail = max(80, lipgloss.Width(clean)*2+8)
+	}
+	var sgr string
+	if hasStyle {
+		sgr = extractStyleSGR(style)
+	}
+	if singleLineTruncate {
+		if lipgloss.Width(clean) > avail {
+			clean = truncateEndWithEllipsis(clean, avail)
+		}
+		lines := renderArabicParagraphSpans([]styledSpan{{text: clean, sgr: sgr}}, avail)
+		if len(lines) > 0 {
+			return lines[0]
+		}
+		return ""
+	}
+	lines := renderArabicStyledText(clean, style, hasStyle, avail)
+	return strings.Join(lines, "\n")
+}
+
+// renderDisplaySpansLine renders multiple logical styled spans on a single paragraph line,
+// reshaping and BiDi-reordering them together in a single pass when Arabic/RTL is present
+// and arabicReshapeEnabled() is active.
+func renderDisplaySpansLine(specs []styledSpanSpec, maxWidth int) string {
+	if len(specs) == 0 {
+		return ""
+	}
+	anyArabic := false
+	cleaned := make([]styledSpanSpec, len(specs))
+	for i, sp := range specs {
+		c := sanitizeForDisplay(sp.text)
+		if needsArabicDisplay(c) {
+			anyArabic = true
+		}
+		sp.text = c
+		cleaned[i] = sp
+	}
+	if !arabicReshapeEnabled() || !anyArabic {
+		var b strings.Builder
+		for _, sp := range cleaned {
+			if sp.hasStyle {
+				b.WriteString(renderStyledSpan(sp.style, sp.text))
+			} else {
+				b.WriteString(sp.text)
+			}
+		}
+		return b.String()
+	}
+
+	spans := make([]styledSpan, 0, len(cleaned))
+	for _, sp := range cleaned {
+		var sgr string
+		if sp.hasStyle {
+			sgr = extractStyleSGR(sp.style)
+		}
+		spans = append(spans, styledSpan{
+			text:       expandDisplayTabs(sp.text),
+			sgr:        sgr,
+			protectLTR: sp.protectLTR,
+		})
+	}
+	avail := maxWidth
+	if avail <= 0 {
+		avail = 80
+	}
+	return strings.Join(renderArabicParagraphSpans(spans, avail), "\n")
+}
+
+func renderStyledBox(base lipgloss.Style, width int, content string) string {
+	s := activeBoxStyle(base)
+	if isColorDisabled() {
+		s = s.UnsetBorderForeground().UnsetForeground().UnsetBold()
+	}
+	return s.Width(width).Render(content)
+}
