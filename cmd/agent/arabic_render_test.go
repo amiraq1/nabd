@@ -155,9 +155,14 @@ func TestArabicShapingFormsAndLigatures(t *testing.T) {
 			want: "\uFE92",
 		},
 		{
-			name: "unsupported_persian_and_extended_runes_preserved_not_dropped",
+			name: "extended_persian_and_kurdish_runes_shaped_via_forms_a",
 			in:   "گپچژ",
-			want: "گپچژ",
+			want: "\uFB94\uFB59\uFB7D\uFB8B",
+		},
+		{
+			name: "unsupported_extended_runes_preserved_not_dropped",
+			in:   "ٹڈڑں",
+			want: "ٹڈڑں",
 		},
 		{
 			name: "ascii_unchanged_fast_path",
