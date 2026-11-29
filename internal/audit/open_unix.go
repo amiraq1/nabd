@@ -35,6 +35,13 @@ func openRegularInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInf
 	return f, info, nil
 }
 
+// openRegularForSealInAuditDir opens audit.log for the rotation seal. POSIX
+// fsync succeeds on a read-only descriptor, so the verified handle is reused
+// unchanged and the read-only open stays the only way to reach the file here.
+func openRegularForSealInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInfo, error) {
+	return openRegularInAuditDir(root, baseName)
+}
+
 func openActiveLogForAppend(root *os.Root, createExcl bool) (*os.File, os.FileInfo, error) {
 	d, err := openAuditLockDir(root, true)
 	if err != nil {

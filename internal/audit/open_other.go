@@ -53,6 +53,13 @@ func openRegularInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInf
 	return f, info, nil
 }
 
+// openRegularForSealInAuditDir opens audit.log for the rotation seal. These
+// platforms have no writable-handle requirement for a file sync, so the
+// read-only verification handle is reused unchanged.
+func openRegularForSealInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInfo, error) {
+	return openRegularInAuditDir(root, baseName)
+}
+
 func openActiveLogForAppend(root *os.Root, createExcl bool) (*os.File, os.FileInfo, error) {
 	if root == nil {
 		return nil, nil, errors.New("audit: nil root")

@@ -48,6 +48,69 @@ func openRegularInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInf
 	return f, info, nil
 }
 
+// openRegularForSealInAuditDir opens audit.log for the rotation seal. Unlike
+// the read-only verification opener, this handle must carry write access:
+// os.File.Sync maps to FlushFileBuffers, which fails with ERROR_ACCESS_DENIED
+// on a handle opened with GENERIC_READ alone. The extra access is limited to the
+// single file this rotation is about to rename into an archive, and the same
+// reparse-point, directory and regular-file checks are applied to the handle.
+func openRegularForSealInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInfo, error) {
+	if root == nil {
+		return nil, nil, errors.New("audit: nil root")
+	}
+	dirPath := filepath.Join(root.Name(), dir)
+	d, err := safefs.VerifyDirNoReparseWindows(dirPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = d.Close()
+
+	fullPath := filepath.Join(dirPath, baseName)
+	utf16Path, err := windows.UTF16PtrFromString(fullPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	h, err := windows.CreateFile(
+		utf16Path,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
+			return nil, nil, os.ErrNotExist
+		}
+		return nil, nil, fmt.Errorf("audit: open %s for seal: %w", baseName, err)
+	}
+	f := os.NewFile(uintptr(h), fullPath)
+	if f == nil {
+		_ = windows.CloseHandle(h)
+		return nil, nil, fmt.Errorf("audit: invalid handle for %s", baseName)
+	}
+	var bhfi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &bhfi); err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if bhfi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("audit: refusing reparse point %s", baseName)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("audit: stat %s: %w", baseName, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("audit: %s is not a regular file", baseName)
+	}
+	return f, info, nil
+}
+
 func openActiveLogForAppend(root *os.Root, createExcl bool) (*os.File, os.FileInfo, error) {
 	if root == nil {
 		return nil, nil, errors.New("audit: nil root")

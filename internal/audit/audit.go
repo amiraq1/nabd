@@ -466,8 +466,18 @@ func (l *Log) verifyDiskLocked(listing auditDirListing, requireFinalNewline bool
 	return snap, nil
 }
 
+// auditFileOpener opens a file inside .nabd for verification. Rotation passes
+// the seal opener, whose handle must be flushable on platforms where syncing a
+// read-only descriptor is not supported; every other path keeps the read-only
+// opener.
+type auditFileOpener func(*os.Root, string) (*os.File, os.FileInfo, error)
+
 func (l *Log) readAndScanLogFile(baseName, baseHash string, baseSeq uint64, requireFinalNewline bool) (*os.File, os.FileInfo, fileID, chainState, error) {
-	f, info, err := openRegularInAuditDir(l.root, baseName)
+	return l.readAndScanLogFileWith(openRegularInAuditDir, baseName, baseHash, baseSeq, requireFinalNewline)
+}
+
+func (l *Log) readAndScanLogFileWith(open auditFileOpener, baseName, baseHash string, baseSeq uint64, requireFinalNewline bool) (*os.File, os.FileInfo, fileID, chainState, error) {
+	f, info, err := open(l.root, baseName)
 	if err != nil {
 		if baseName == logBaseName && errors.Is(err, os.ErrNotExist) {
 			return nil, nil, fileID{}, chainState{}, err
@@ -1020,7 +1030,7 @@ func (l *Log) tryFastAppendVerifyLocked(listing auditDirListing) (bool, statePay
 
 func (l *Log) rotateActiveLocked(st statePayload) (statePayload, error) {
 	// T1: full verification of active audit.log before sealing it into an archive.
-	f, info, _, state, err := l.readAndScanLogFile(logBaseName, l.activeBaseHash, l.activeBaseSeq, true)
+	f, info, _, state, err := l.readAndScanLogFileWith(openRegularForSealInAuditDir, logBaseName, l.activeBaseHash, l.activeBaseSeq, true)
 	if err != nil {
 		return st, err
 	}
