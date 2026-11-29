@@ -210,3 +210,65 @@ jobs:
           path: ${{ env.DIST }}
           if-no-files-found: error
           retention-days: 7
+
+  # Windows must execute, not only compile: the cross-build step proves the code
+  # builds for windows/amd64, but it never runs a test. The rotation bug fixed in
+  # #60 (FlushFileBuffers on a read-only handle) shipped green through that gap:
+  # 14 *_windows.go files had zero runtime proof before this job existed.
+  test-windows:
+    name: test (windows amd64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The hosted runner hands the job an 8.3 short %TMP% such as
+      # C:\Users\RUNNER~1\AppData\Local\Temp, while filepath.EvalSymlinks
+      # returns the long form; path-containment tests then compare two different
+      # strings and fail. Keep the same private directory (RUNNER_TEMP grants a
+      # broad group read, which the key-file ACL check rejects) and only address
+      # it by its long name. The originals are echoed so the log keeps the proof.
+      - name: use a canonical temp root
+        shell: pwsh
+        run: |
+          Write-Output "original TMP=$env:TMP"
+          Write-Output "original TEMP=$env:TEMP"
+          $tmp = Join-Path $env:USERPROFILE 'AppData\Local\Temp\nabd-tests'
+          if ($tmp.Contains('~')) { throw "temp root is still an 8.3 short path: $tmp" }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Write-Output "canonical temp root: $tmp"
+          "TMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TEMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: verify native windows/amd64
+        shell: bash
+        run: |
+          set -euo pipefail
+          go env GOOS GOARCH
+          test "$(go env GOOS)" = "windows"
+          test "$(go env GOARCH)" = "amd64"
+
+      - name: gofmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad="$(gofmt -l .)"
+          if [ -n "$bad" ]; then echo "::error::files not gofmt'd:"; echo "$bad"; exit 1; fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go mod verify
+        run: go mod verify
+
+      - name: go test
+        run: go test ./... -count=1
