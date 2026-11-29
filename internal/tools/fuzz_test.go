@@ -142,6 +142,15 @@ func FuzzResolveSafePath(f *testing.F) {
 		f.Add(s)
 	}
 
+	// Compare against a canonical workspace root. On Windows the workspace can
+	// sit under an 8.3 short path (%TEMP% reported as C:\Users\RUNNER~1\...)
+	// while EvalSymlinks returns the long form, and Rel would then report every
+	// resolved path as outside the workspace.
+	canonicalDir := dir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		canonicalDir = resolved
+	}
+
 	f.Fuzz(func(t *testing.T, relPath string) {
 		if len(relPath) > 4096 {
 			return
@@ -170,7 +179,7 @@ func FuzzResolveSafePath(f *testing.F) {
 		}
 		abs := filepath.Join(dir, got)
 		if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-			relResolved, relErr := filepath.Rel(dir, resolved)
+			relResolved, relErr := filepath.Rel(canonicalDir, resolved)
 			if relErr != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
 				t.Fatalf("resolveSafePath(%q) resolved symlink outside workspace: %q", relPath, resolved)
 			}

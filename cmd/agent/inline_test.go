@@ -37,6 +37,13 @@ func (b *syncBytesBuffer) String() string {
 	return b.buf.String()
 }
 
+// inlineAwaitTimeout bounds how long an end-to-end inline test waits for the
+// print it is about to assert. The conditions below are event based; the
+// deadline only decides when a stalled program counts as a failure. Three
+// seconds was tight enough that a loaded 2-vCPU CI runner missed it while no
+// assertion changed, so the budget is generous and still bounded.
+const inlineAwaitTimeout = 20 * time.Second
+
 func waitUntil(timeout time.Duration, cond func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -168,7 +175,7 @@ func TestInlineModeActivationAndProgramOptions(t *testing.T) {
 			defer close(waitErrCh)
 			defer func() { _ = pw.Close() }()
 			p.Send(tea.WindowSizeMsg{Width: 60, Height: 18})
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "Type / for commands")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for inline startup welcome banner")
@@ -176,7 +183,7 @@ func TestInlineModeActivationAndProgramOptions(t *testing.T) {
 				return
 			}
 			_, _ = pw.Write([]byte("hello inline"))
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "hello inline")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for hello inline in composer")
@@ -262,7 +269,7 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 		defer close(waitErrCh)
 		defer func() { _ = pw.Close() }()
 		p.Send(tea.WindowSizeMsg{Width: 80, Height: 24})
-		if !waitUntil(3*time.Second, func() bool {
+		if !waitUntil(inlineAwaitTimeout, func() bool {
 			return strings.Contains(stripTestANSI(out.String()), "Type / for commands")
 		}) {
 			waitErrCh <- fmt.Errorf("timed out waiting for startup inline welcome banner")
@@ -271,7 +278,7 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 		}
 		clockOffsetNs.Store(int64(3 * time.Second))
 		_, _ = pw.Write([]byte("read note.txt\r"))
-		if !waitUntil(3*time.Second, func() bool {
+		if !waitUntil(inlineAwaitTimeout, func() bool {
 			return client.callCount() >= 2 && strings.Contains(stripTestANSI(out.String()), "Read note.txt successfully.")
 		}) {
 			waitErrCh <- fmt.Errorf("timed out waiting for assistant final inline print")
@@ -279,7 +286,7 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 			return
 		}
 		_, _ = pw.Write([]byte("/status\r"))
-		if !waitUntil(3*time.Second, func() bool {
+		if !waitUntil(inlineAwaitTimeout, func() bool {
 			return strings.Contains(stripTestANSI(out.String()), "=== NabdCoder Status ===")
 		}) {
 			waitErrCh <- fmt.Errorf("timed out waiting for /status inline print")
@@ -299,7 +306,13 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 	got := finalModel.(uiModel)
 
 	plainOut := stripTestANSI(out.String())
-	if count := strings.Count(plainOut, "read note.txt"); count != 1 {
+	// Count the scrollback print, not the live composer. Inline Mode renders only
+	// the composer box and footer in its frame, so a repaint can echo the typed
+	// text into the same buffer (timing dependent; it appeared on a loaded CI
+	// runner). A print is the glyph followed by two spaces (userPrefixStyle); the
+	// composer renders the glyph followed by one space, so this counts prints
+	// exactly once each without matching transient frames.
+	if count := strings.Count(plainOut, activePromptGlyph()+"  read note.txt"); count != 1 {
 		t.Fatalf("expected user prompt printed once, got %d times in:\n%s", count, plainOut)
 	}
 	if count := strings.Count(plainOut, "Read note.txt successfully."); count != 1 {
@@ -383,7 +396,7 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 		defer close(pruneErrCh)
 		defer func() { _ = pwPrune.Close() }()
 		pPrune.Send(tea.WindowSizeMsg{Width: 60, Height: 20})
-		if !waitUntil(3*time.Second, func() bool {
+		if !waitUntil(inlineAwaitTimeout, func() bool {
 			return strings.Contains(stripTestANSI(pruneOut.String()), "Type / for commands")
 		}) {
 			pruneErrCh <- fmt.Errorf("timed out waiting for post-prune welcome")
@@ -391,7 +404,7 @@ func TestInlineModePrintOnceCompactViewAndPruneSafety(t *testing.T) {
 			return
 		}
 		_, _ = pwPrune.Write([]byte("after-prune-msg\r"))
-		if !waitUntil(3*time.Second, func() bool {
+		if !waitUntil(inlineAwaitTimeout, func() bool {
 			plain := stripTestANSI(pruneOut.String())
 			return strings.Contains(plain, "❯  after-prune-msg") && strings.Contains(plain, "●  done")
 		}) {
@@ -581,7 +594,7 @@ func TestInlineModeSecurityGatesDisclosureAndApproval(t *testing.T) {
 			defer close(appErrCh)
 			defer func() { _ = pwApp.Close() }()
 			pApp.Send(tea.WindowSizeMsg{Width: 36, Height: 14})
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(appOutBuf.String()), "Approve edit_file? [Y/N]")
 			}) {
 				appErrCh <- fmt.Errorf("timed out waiting for approval prompt")
@@ -589,7 +602,7 @@ func TestInlineModeSecurityGatesDisclosureAndApproval(t *testing.T) {
 				return
 			}
 			_, _ = pwApp.Write([]byte("y"))
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(appOutBuf.String()), "Review tool output")
 			}) {
 				appErrCh <- fmt.Errorf("timed out waiting for disclosure after edit_file execution")
@@ -597,7 +610,7 @@ func TestInlineModeSecurityGatesDisclosureAndApproval(t *testing.T) {
 				return
 			}
 			_, _ = pwApp.Write([]byte("n"))
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				plain := stripTestANSI(appOutBuf.String())
 				return strings.Contains(plain, "Tool output disclosure") && strings.Contains(plain, "●  done")
 			}) {
@@ -691,7 +704,7 @@ func TestInlineModeClearCtrlOCopyNarrowAndDisplayModes(t *testing.T) {
 			defer close(waitErrCh)
 			defer func() { _ = pw.Close() }()
 			p.Send(tea.WindowSizeMsg{Width: 60, Height: 20})
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "Type / for commands")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for inline welcome")
@@ -699,7 +712,7 @@ func TestInlineModeClearCtrlOCopyNarrowAndDisplayModes(t *testing.T) {
 				return
 			}
 			_, _ = pw.Write([]byte{0x0f}) // Ctrl+O
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "Full Output")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for Ctrl+O expanded output")
@@ -707,7 +720,7 @@ func TestInlineModeClearCtrlOCopyNarrowAndDisplayModes(t *testing.T) {
 				return
 			}
 			_, _ = pw.Write([]byte("/copy code\r"))
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "sent via OSC 52")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for /copy status")
@@ -715,7 +728,7 @@ func TestInlineModeClearCtrlOCopyNarrowAndDisplayModes(t *testing.T) {
 				return
 			}
 			_, _ = pw.Write([]byte("/clear\r"))
-			if !waitUntil(3*time.Second, func() bool {
+			if !waitUntil(inlineAwaitTimeout, func() bool {
 				return strings.Contains(stripTestANSI(out.String()), "Session cleared")
 			}) {
 				waitErrCh <- fmt.Errorf("timed out waiting for /clear divider")

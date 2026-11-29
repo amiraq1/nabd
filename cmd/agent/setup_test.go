@@ -399,6 +399,50 @@ func TestSetupValidateConfigDirNotInWorkspace(t *testing.T) {
 	if err := validateConfigDirNotInWorkspace(outside, workspace); err != nil {
 		t.Fatalf("expected outside config dir to be accepted, got error: %v", err)
 	}
+
+	// 5. A workspace reached through a symlink must still be seen to contain its
+	//    own child, even when the config directory does not exist yet. Comparing
+	//    a resolved workspace against a raw config path used to let this pass.
+	realRoot := filepath.Join(t.TempDir(), "real")
+	realWorkspace := filepath.Join(realRoot, "project")
+	if err := os.MkdirAll(realWorkspace, 0755); err != nil {
+		t.Fatalf("mkdir real workspace: %v", err)
+	}
+	linkRoot := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	linkedWorkspace := filepath.Join(linkRoot, "project")
+
+	canonicalCases := []struct {
+		name    string
+		config  string
+		wantErr bool
+	}{
+		{"missing config under linked workspace", filepath.Join(linkedWorkspace, "config"), true},
+		{"missing config under real path, linked workspace", filepath.Join(realWorkspace, "config"), true},
+		{"missing nested config under linked workspace", filepath.Join(linkedWorkspace, "config2", "nabd"), true},
+		{"linked workspace itself", linkedWorkspace, true},
+		{"sibling outside linked workspace", filepath.Join(linkRoot, "outside"), false},
+	}
+	for _, tc := range canonicalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateConfigDirNotInWorkspace(tc.config, linkedWorkspace)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected rejection for %q, got nil", tc.config)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected acceptance for %q, got %v", tc.config, err)
+			}
+		})
+	}
+
+	// 6. Canonicalization keeps a missing tail while resolving what exists, so a
+	//    config directory that is created later is compared in the same form.
+	missing := filepath.Join(realWorkspace, "not-yet", "nabd")
+	if got := canonicalContainmentPath(missing); got != missing {
+		t.Fatalf("canonicalContainmentPath(%q) = %q, want the resolved path with the missing tail kept", missing, got)
+	}
 }
 
 func TestSetupReset(t *testing.T) {
