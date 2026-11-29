@@ -776,10 +776,8 @@ func renderMarkdownSafe(rawText string, width int) string {
 			continue
 		}
 
-		// Numbered list (e.g. "1. ")
-		if len(trimmed) > 3 && trimmed[0] >= '0' && trimmed[0] <= '9' && trimmed[1] == '.' && trimmed[2] == ' ' {
-			prefix := trimmed[:3]
-			item := trimmed[3:]
+		// Numbered list (e.g. "1. ", "10. ")
+		if prefix, item, ok := parseOrderedListItem(trimmed); ok {
 			if reshapeArabic && needsArabicDisplay(item) {
 				if spans, ok := parseInlineMarkdownSpans(item, ""); ok {
 					numPrefix := headerMutedStyle.Render("  " + prefix)
@@ -819,6 +817,19 @@ func renderMarkdownSafe(rawText string, width int) string {
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// parseOrderedListItem extracts an ordered Markdown list prefix ("1. ", "10. ", ...)
+// and item body when trimmed begins with one or more ASCII digits followed by ". ".
+func parseOrderedListItem(trimmed string) (prefix, item string, ok bool) {
+	i := 0
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	if i == 0 || i+2 >= len(trimmed) || trimmed[i] != '.' || trimmed[i+1] != ' ' {
+		return "", "", false
+	}
+	return trimmed[:i+2], trimmed[i+2:], true
 }
 
 func renderArabicHeading(prefix, title string, style lipgloss.Style, width int) string {

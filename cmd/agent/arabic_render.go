@@ -68,9 +68,11 @@ func needsArabicDisplay(s string) bool {
 }
 
 // Arabic Joining_Type classification based on Unicode ArabicShaping.txt (Unicode 15.1/16.0).
-// Coverage is limited to standard Arabic letters mapped to Arabic Presentation Forms-B
-// (U+FE80..U+FEFC) plus Tatweel (U+0640) and Lam-Alef ligatures. Extended Arabic-script
-// letters outside U+FE80..U+FEFC are preserved at their logical codepoints (never dropped).
+// Coverage includes standard Arabic letters mapped to Arabic Presentation Forms-B
+// (U+FE80..U+FEFC), common extended Arabic-script letters (چ گ پ ژ ک ی ڤ) mapped to
+// Presentation Forms-A (U+FB50..U+FDFF), Tatweel (U+0640), and Lam-Alef ligatures.
+// Extended Arabic-script letters outside this table are preserved at their logical
+// codepoints (never dropped).
 type arabicJoinType uint8
 
 const (
@@ -90,7 +92,9 @@ type arabicGlyphForms struct {
 }
 
 // arabicFormsTable maps U+0621..U+064A and U+0640 to Unicode Arabic Presentation Forms-B
-// (U+FE80..U+FEFC). Unmapped runes fall back to their original logical codepoint.
+// (U+FE80..U+FEFC), plus common extended Arabic-script letters (پ چ ژ ڤ ک گ ی) to
+// Presentation Forms-A (U+FB56..U+FBFF). Unmapped runes fall back to their original
+// logical codepoint.
 var arabicFormsTable = map[rune]arabicGlyphForms{
 	0x0621: {joinNone, 0xFE80, 0, 0, 0},                   // ء HAMZA
 	0x0622: {joinRight, 0xFE81, 0xFE82, 0, 0},             // آ ALEF WITH MADDA ABOVE
@@ -129,6 +133,13 @@ var arabicFormsTable = map[rune]arabicGlyphForms{
 	0x0648: {joinRight, 0xFEED, 0xFEEE, 0, 0},             // و WAW
 	0x0649: {joinRight, 0xFEEF, 0xFEF0, 0, 0},             // ى ALEF MAKSURA
 	0x064A: {joinDual, 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4},    // ي YEH
+	0x067E: {joinDual, 0xFB56, 0xFB57, 0xFB58, 0xFB59},    // پ PEH
+	0x0686: {joinDual, 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D},    // چ TCHEH
+	0x0698: {joinRight, 0xFB8A, 0xFB8B, 0, 0},             // ژ JEH
+	0x06A4: {joinDual, 0xFB6A, 0xFB6B, 0xFB6C, 0xFB6D},    // ڤ VEH
+	0x06A9: {joinDual, 0xFB8E, 0xFB8F, 0xFB90, 0xFB91},    // ک KEHEH
+	0x06AF: {joinDual, 0xFB92, 0xFB93, 0xFB94, 0xFB95},    // گ GAF
+	0x06CC: {joinDual, 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF},    // ی FARSI YEH
 }
 
 func lamAlefLigature(alef rune, connectPrev bool) (rune, bool) {
@@ -832,20 +843,23 @@ func reorderLinePracticalBiDi(clusters []styledCluster, baseRTL bool) []styledCl
 			stack = stack[:matchPos]
 
 			// Determine bracket direction:
-			// 1. If flanked directly on the outside by LTR call syntax (e.g. foo(bar)), keep LTR.
+			// 1. If flanked directly on the outside by LTR call syntax (e.g. foo(bar), foo(123)), keep LTR.
 			// 2. Else if any RTL exists inside and baseRTL is true, use RTL.
 			// 3. Else if interior has strong chars matching baseRTL (or only LTR in LTR base), use that.
 			hasInnerRTL := false
 			hasInnerLTR := false
+			hasInnerNum := false
 			for k := openIdx + 1; k < i; k++ {
 				if out[k].dir == clsRTL {
 					hasInnerRTL = true
 				} else if out[k].dir == clsLTR || out[k].protectLTR {
 					hasInnerLTR = true
+				} else if out[k].dir == clsEN || out[k].dir == clsAN {
+					hasInnerNum = true
 				}
 			}
 			pairRTL := baseRTL
-			if openIdx > 0 && isLTRToken[openIdx-1] && hasInnerLTR && !hasInnerRTL {
+			if openIdx > 0 && isLTRToken[openIdx-1] && (hasInnerLTR || hasInnerNum) && !hasInnerRTL {
 				pairRTL = false
 			} else if baseRTL {
 				pairRTL = true
@@ -950,6 +964,18 @@ func formatVisualClusters(clusters []styledCluster) string {
 //
 // on a single logical paragraph (no embedded '\n') and returns visual lines <= avail.
 func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
+	var normalizedSpans []styledSpan
+	for i, sp := range spans {
+		if strings.ContainsRune(sp.text, '\t') {
+			if normalizedSpans == nil {
+				normalizedSpans = append([]styledSpan(nil), spans...)
+			}
+			normalizedSpans[i].text = expandDisplayTabs(sp.text)
+		}
+	}
+	if normalizedSpans != nil {
+		spans = normalizedSpans
+	}
 	clusters := shapeAndGroupSpans(spans)
 	if len(clusters) == 0 {
 		return []string{""}
@@ -986,9 +1012,21 @@ func clampClustersToWidth(clusters []styledCluster, maxWidth int) []styledCluste
 	return res
 }
 
+const displayTabSpaces = "    "
+
+// expandDisplayTabs replaces horizontal tabs with fixed spaces so lipgloss.Width
+// matches terminal cell advance and never treats tabs as zero-width.
+func expandDisplayTabs(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	return strings.ReplaceAll(s, "\t", displayTabSpaces)
+}
+
 // renderArabicStyledText transforms an already-sanitized multi-line string using a base
 // lipgloss.Style, wrapping to avail columns while preserving newlines and SGR styles.
 func renderArabicStyledText(sanitized string, style lipgloss.Style, hasStyle bool, avail int) []string {
+	sanitized = expandDisplayTabs(sanitized)
 	var sgr string
 	if hasStyle {
 		sgr = extractStyleSGR(style)
