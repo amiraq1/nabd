@@ -586,6 +586,71 @@ func formatToolSummary(name string, rawArgs string, result string) string {
 		}
 		return fmt.Sprintf("memory_save -> %d bytes", len(result))
 
+	case "browser_start":
+		var res struct {
+			SessionID string `json:"session_id"`
+			Mode      string `json:"mode"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil && res.SessionID != "" {
+			return fmt.Sprintf("browser_start -> session %s (%s)", sanitizeSingleLineDisplay(res.SessionID), sanitizeSingleLineDisplay(res.Mode))
+		}
+		return "browser_start -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
+	case "browser_snapshot":
+		var res struct {
+			SnapshotID string `json:"snapshot_id"`
+			Truncated  bool   `json:"truncated"`
+			Nodes      []any  `json:"nodes"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil && res.SnapshotID != "" {
+			suffix := ""
+			if res.Truncated {
+				suffix = " (truncated)"
+			}
+			return fmt.Sprintf("browser_snapshot -> %s, %d nodes%s", sanitizeSingleLineDisplay(res.SnapshotID), len(res.Nodes), suffix)
+		}
+		return "browser_snapshot -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
+	case "browser_extract":
+		var res struct {
+			Title string `json:"title"`
+			Items []any  `json:"items"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil {
+			return fmt.Sprintf("browser_extract -> %d items (%s)", len(res.Items), sanitizeSingleLineDisplay(res.Title))
+		}
+		return "browser_extract -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
+	case "browser_goto":
+		var res struct {
+			URL   string `json:"url"`
+			Title string `json:"title"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil && res.URL != "" {
+			return fmt.Sprintf("browser_goto -> %s (%s)", sanitizeSingleLineDisplay(res.URL), sanitizeSingleLineDisplay(res.Title))
+		}
+		return "browser_goto -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
+	case "browser_screenshot":
+		var res struct {
+			Path  string `json:"path"`
+			Bytes int    `json:"bytes"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil && res.Path != "" {
+			return fmt.Sprintf("browser_screenshot -> %s (%d bytes)", sanitizeSingleLineDisplay(res.Path), res.Bytes)
+		}
+		return "browser_screenshot -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
+	case "browser_click", "browser_fill", "browser_fill_form", "browser_select", "browser_press", "browser_scroll":
+		var res struct {
+			OK         bool   `json:"ok"`
+			Generation uint64 `json:"generation"`
+		}
+		if json.Unmarshal([]byte(result), &res) == nil && res.OK {
+			return fmt.Sprintf("%s -> ok (generation %d)", name, res.Generation)
+		}
+		return name + " -> " + truncate(sanitizeSingleLineDisplay(result), 80)
+
 	default:
 		return name + " -> " + truncate(result, maxUIDisplayChars)
 	}

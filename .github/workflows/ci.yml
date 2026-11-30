@@ -118,9 +118,12 @@ jobs:
             exit 1
           fi
 
+      # v1.10.0 is required: the x/tools v0.29 bundled with govulncheck v1.1.4
+      # panics ("unexpected expr: *ast.KeyValueExpr") building SSA for
+      # GOOS=linux sources.
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           "$(go env GOPATH)/bin/govulncheck" ./...
 
       - name: staticcheck
