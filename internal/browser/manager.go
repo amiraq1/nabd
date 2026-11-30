@@ -364,6 +364,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 		AuditKeysPath:       m.auditKeys,
 	}
 	m.mu.Unlock()
+	applyDevBypass(&opts)
 
 	sess, ctrl, err := m.open(ctx, opts)
 	if err != nil {
