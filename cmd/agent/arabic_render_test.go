@@ -161,8 +161,10 @@ func TestArabicShapingFormsAndLigatures(t *testing.T) {
 		},
 		{
 			name: "unsupported_extended_runes_preserved_not_dropped",
-			in:   "ٹڈڑں",
-			want: "ٹڈڑں",
+			// U+06AA, U+06AD, U+06B1 are not in arabicFormsTable. (The Urdu letters
+			// previously used here are now shaped; see TestArabicUrduJoiningTypesAndForms.)
+			in:   "\u06AA\u06AD\u06B1",
+			want: "\u06AA\u06AD\u06B1",
 		},
 		{
 			name: "ascii_unchanged_fast_path",
@@ -606,6 +608,349 @@ func TestArabicLogicalInvariantsCopyLLMInputAndSecurityGates(t *testing.T) {
 			if m.messages[len(m.messages)-1].Content != longArabic {
 				t.Fatalf("inline=%v approved disclosure payload mutated", inline)
 			}
+		}
+	})
+}
+
+// --- Regression tests for the arabic-render-polish fixes -------------------------------
+
+func renderOneForTest(spans []styledSpan, avail int) []string {
+	return renderArabicParagraphSpans(spans, avail)
+}
+
+func TestArabicProtectedTextWrapsAtWordBoundaries(t *testing.T) {
+	cases := []struct {
+		name  string
+		in    string
+		width int
+		want  []string
+	}{
+		{"word_then_overlong_word", "aaaa bbbbbbbbbbbbbbbbbb", 12, []string{"aaaa", "bbbbbbbbbbbb", "bbbbbb"}},
+		{"short_then_overlong_word", "short aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 9,
+			[]string{"short", "aaaaaaaaa", "aaaaaaaaa", "aaaaaaaaa", "aaaaa"}},
+		{"words_fit_on_one_line", "go run main.go", 20, []string{"go run main.go"}},
+		{"breaks_between_words", "go run main.go", 7, []string{"go run", "main.go"}},
+	}
+	for _, tc := range cases {
+		t.Run("plain_"+tc.name, func(t *testing.T) {
+			got := wrapClustersByWidthPlain(tc.in, tc.width)
+			assertLinesEqual(t, got, tc.want)
+			assertNoContentLoss(t, tc.in, got, tc.width)
+		})
+		t.Run("protected_span_"+tc.name, func(t *testing.T) {
+			// The same text inside a protected inline-code span must wrap identically and
+			// keep its LTR order (no reversal) in an LTR line.
+			got := renderOneForTest([]styledSpan{{text: tc.in, protectLTR: true}}, tc.width)
+			assertLinesEqual(t, got, tc.want)
+			assertNoContentLoss(t, tc.in, got, tc.width)
+		})
+	}
+
+	t.Run("space_classified_before_protect_flag", func(t *testing.T) {
+		if got := classifyCluster(' ', true); got != clsWS {
+			t.Fatalf("protected space must be clsWS, got %v", got)
+		}
+		if got := classifyCluster('a', true); got != clsLTR {
+			t.Fatalf("protected letter must stay clsLTR, got %v", got)
+		}
+		if got := classifyCluster('.', true); got != clsLTR {
+			t.Fatalf("protected punctuation must stay clsLTR, got %v", got)
+		}
+	})
+
+	t.Run("inline_code_with_spaces_inside_arabic_line_keeps_order", func(t *testing.T) {
+		spans := []styledSpan{
+			{text: "مرحبا "},
+			{text: "go run main.go", protectLTR: true},
+			{text: " الآن"},
+		}
+		in := spans[1].text
+		lines := renderOneForTest(spans, 10)
+		for i, l := range lines {
+			if lipgloss.Width(l) > 10 {
+				t.Fatalf("line %d exceeds width: %q", i, l)
+			}
+		}
+		// Code words appear in logical order across the visual lines and are never reversed.
+		var words []string
+		for _, l := range lines {
+			for _, f := range strings.Fields(l) {
+				if f == "go" || f == "run" || f == "main.go" {
+					words = append(words, f)
+				}
+			}
+		}
+		if got := strings.Join(words, " "); got != in {
+			t.Fatalf("code content/order changed: got %q want %q (lines %q)", got, in, lines)
+		}
+	})
+
+	t.Run("inputs_not_mutated", func(t *testing.T) {
+		spans := []styledSpan{{text: "aaaa bbbbbbbbbbbbbbbbbb", protectLTR: true, sgr: "\x1b[1m"}}
+		before := spans[0]
+		_ = renderOneForTest(spans, 12)
+		if spans[0] != before {
+			t.Fatalf("span mutated: %#v", spans[0])
+		}
+	})
+}
+
+func assertLinesEqual(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("lines = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("line %d = %q, want %q (all %q)", i, got[i], want[i], got)
+		}
+	}
+}
+
+// assertNoContentLoss checks width bounds, UTF-8 validity, no blank lines, and that no
+// non-space character was dropped or reordered when wrapped lines are concatenated.
+func assertNoContentLoss(t *testing.T, in string, lines []string, width int) {
+	t.Helper()
+	var joined strings.Builder
+	for i, l := range lines {
+		if !utf8.ValidString(l) {
+			t.Fatalf("line %d invalid UTF-8", i)
+		}
+		if w := lipgloss.Width(l); w > width {
+			t.Fatalf("line %d width %d > %d: %q", i, w, width, l)
+		}
+		if strings.TrimSpace(l) == "" {
+			t.Fatalf("line %d is blank: %q", i, lines)
+		}
+		joined.WriteString(l)
+	}
+	strip := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	if strip(joined.String()) != strip(in) {
+		t.Fatalf("content changed: got %q want %q", strip(joined.String()), strip(in))
+	}
+}
+
+func TestArabicNumericTerminatorsAndSigns(t *testing.T) {
+	const (
+		alan  = "\uFEE5\uFEF5\uFE8D"       // الآن (visual)
+		khasm = "\uFEE2\uFEBC\uFEA7"       // خصم (visual)
+		ittsl = "\uFEDE\uFEBC\uFE97\uFE8D" // اتصل (visual)
+	)
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"percent_after_en", "خصم 50% الآن", alan + " 50% " + khasm},
+		{"percent_before_en", "خصم %50 الآن", alan + " %50 " + khasm},
+		{"percent_after_arabic_indic", "خصم ٥٠٪ الآن", alan + " ٥٠٪ " + khasm},
+		{"percent_ascii_after_arabic_indic", "خصم ٥٠% الآن", alan + " ٥٠% " + khasm},
+		{"stacked_terminators", "خصم ٥٠٪٪ الآن", alan + " ٥٠٪٪ " + khasm},
+		{"per_mille", "خصم 5‰ الآن", alan + " 5‰ " + khasm},
+		{"degree_and_plus_minus", "خصم 5° و ±3", "±3 \uFEED 5° " + khasm},
+		{"space_breaks_adjacency", "خصم 50 % الآن", alan + " % 50 " + khasm},
+		{"symbol_without_number", "خصم % الآن", alan + " % " + khasm},
+		{"percent_with_latin_prefix", "خصم a50% الآن", alan + " a50% " + khasm},
+		{"plus_prefix_number", "اتصل +966 الآن", alan + " +966 " + ittsl},
+		{"plus_without_number", "اتصل + الآن", alan + " + " + ittsl},
+		{"plus_after_space_not_glued_to_letter", "اتصل +a الآن", alan + " a+ " + ittsl},
+		{"sum_keeps_existing_behavior", "خصم 1+2 الآن", alan + " 1+2 " + khasm},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.in
+			lines := renderOneForTest([]styledSpan{{text: in}}, 40)
+			if len(lines) != 1 || lines[0] != tc.want {
+				t.Fatalf("got %q (%s)\nwant %q (%s)", lines, hexRunesForTest(strings.Join(lines, "|")), tc.want, hexRunesForTest(tc.want))
+			}
+			if in != tc.in {
+				t.Fatalf("input mutated")
+			}
+		})
+	}
+
+	t.Run("terminator_set_matches_unicode_18_ET", func(t *testing.T) {
+		for _, r := range []rune{'%', '\u2030', '\u2031', '\u00B0', '\u00B1', '\u066A'} {
+			if !isEuropeanTerminatorRune(r) {
+				t.Fatalf("%U should be a terminator", r)
+			}
+		}
+		// '+' and '-' are ES, '#' and '/' are other classes: none are terminators.
+		for _, r := range []rune{'+', '-', '#', '/', '.', ','} {
+			if isEuropeanTerminatorRune(r) {
+				t.Fatalf("%U must not be a terminator", r)
+			}
+		}
+	})
+}
+
+func TestArabicUrduJoiningTypesAndForms(t *testing.T) {
+	// Joining_Type from ArabicShaping-18.0.0.txt.
+	want := map[rune]arabicJoinType{
+		0x0679: joinDual, 0x0688: joinRight, 0x0691: joinRight, 0x06BA: joinDual,
+		0x06BE: joinDual, 0x06C1: joinDual, 0x06D2: joinRight,
+	}
+	for r, jt := range want {
+		if got := runeJoinType(r); got != jt {
+			t.Errorf("runeJoinType(%U) = %v, want %v", r, got, jt)
+		}
+	}
+	// Presentation forms from UnicodeData 18.0.0 (0 = no such form, never invented).
+	forms := map[rune][4]rune{ // isolated, final, initial, medial
+		0x0679: {0xFB66, 0xFB67, 0xFB68, 0xFB69},
+		0x0688: {0xFB88, 0xFB89, 0, 0},
+		0x0691: {0xFB8C, 0xFB8D, 0, 0},
+		0x06BA: {0xFB9E, 0xFB9F, 0, 0},
+		0x06BE: {0xFBAA, 0xFBAB, 0xFBAC, 0xFBAD},
+		0x06C1: {0xFBA6, 0xFBA7, 0xFBA8, 0xFBA9},
+		0x06D2: {0xFBAE, 0xFBAF, 0, 0},
+	}
+	for r, f := range forms {
+		e, ok := arabicFormsTable[r]
+		if !ok {
+			t.Errorf("%U missing from arabicFormsTable", r)
+			continue
+		}
+		if got := [4]rune{e.isolated, e.final, e.initial, e.medial}; got != f {
+			t.Errorf("%U forms = %X, want %X", r, got, f)
+		}
+	}
+	if effectiveJoinType(0x06BA) != joinRight {
+		t.Errorf("U+06BA lacks initial/medial forms and must act as right-joining")
+	}
+	if effectiveJoinType(0x0628) != joinDual || effectiveJoinType(0x0679) != joinDual {
+		t.Errorf("letters with all four forms must stay dual-joining")
+	}
+
+	// Logical -> visual (shaped, logical order) expectations.
+	shape := func(s string) string { return shapeArabicText(s) }
+	cases := []struct{ name, in, want string }{
+		{"kutta_joins_fully", "کٹہ", "\uFB90\uFB69\uFBA7"},
+		{"zwnj_separates_and_is_removed", "ک\u200cٹہ", "\uFB8E\uFB68\uFBA7"},
+		{"zwnj_before_final_letter", "کٹ\u200cہ", "\uFB90\uFB67\uFBA6"},
+		{"noon_ghunna_final", "بں", "\uFE91\uFB9F"},
+		{"noon_ghunna_does_not_join_next", "ںک", "\uFB9E\uFB8E"},
+		{"dal_family_right_joining", "کڈ", "\uFB90\uFB89"},
+		{"rreh_does_not_join_next", "ڑک", "\uFB8C\uFB8E"},
+		{"yeh_barree_final", "کے", "\uFB90\uFBAF"},
+		{"heh_doachashmee_medial", "کھک", "\uFB90\uFBAD\uFB8F"},
+		{"zwnj_between_beh_teh", "ب\u200cت", "\uFE8F\uFE95"},
+		{"no_zwnj_beh_teh", "بت", "\uFE91\uFE96"},
+		{"mark_stays_on_base_with_zwnj", "کَ\u200cٹ", "\uFB8E\u064E\uFB66"},
+		{"lam_zwnj_alef_no_ligature", "ل\u200cا", "\uFEDD\uFE8D"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.in
+			got := shape(in)
+			if got != tc.want {
+				t.Fatalf("shape(%s) = %s, want %s", hexRunesForTest(in), hexRunesForTest(got), hexRunesForTest(tc.want))
+			}
+			if strings.ContainsRune(got, '\u200C') {
+				t.Fatalf("ZWNJ leaked into visual output")
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("invalid UTF-8")
+			}
+			if in != tc.in {
+				t.Fatalf("input mutated")
+			}
+		})
+	}
+
+	t.Run("zwnj_absent_from_rendered_lines_and_logical_text_untouched", func(t *testing.T) {
+		logical := "ک\u200cٹہ و کٹہ"
+		original := logical
+		lines := renderOneForTest([]styledSpan{{text: logical}}, 20)
+		for _, l := range lines {
+			if strings.ContainsRune(l, '\u200C') {
+				t.Fatalf("ZWNJ in visual line %q", l)
+			}
+		}
+		if logical != original || !strings.ContainsRune(logical, '\u200C') {
+			t.Fatalf("logical text changed")
+		}
+	})
+
+	t.Run("zwnj_inside_protected_code_is_not_touched", func(t *testing.T) {
+		got := renderOneForTest([]styledSpan{{text: "a\u200cb", protectLTR: true}}, 20)
+		if len(got) != 1 || got[0] != "a\u200cb" {
+			t.Fatalf("protected text altered: %q", got)
+		}
+	})
+}
+
+func TestArabicClampClustersToWidthSide(t *testing.T) {
+	mk := func(texts ...string) []styledCluster {
+		cs := make([]styledCluster, len(texts))
+		for i, tx := range texts {
+			cs[i] = styledCluster{text: tx, sgr: "\x1b[1m", width: lipgloss.Width(tx)}
+		}
+		return cs
+	}
+	join := func(cs []styledCluster) string {
+		var b strings.Builder
+		for _, c := range cs {
+			b.WriteString(c.text)
+		}
+		return b.String()
+	}
+	in := mk("a", "b", "c", "d", "e")
+	snapshot := append([]styledCluster(nil), in...)
+
+	t.Run("ltr_keeps_visual_left", func(t *testing.T) {
+		if got := join(clampClustersToWidth(in, 3, false)); got != "abc" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("rtl_keeps_visual_right_start_of_sentence", func(t *testing.T) {
+		if got := join(clampClustersToWidth(in, 3, true)); got != "cde" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("input_slice_unchanged", func(t *testing.T) {
+		clampClustersToWidth(in, 2, true)
+		clampClustersToWidth(in, 2, false)
+		for i := range in {
+			if in[i] != snapshot[i] {
+				t.Fatalf("input mutated at %d", i)
+			}
+		}
+	})
+	t.Run("fits_returns_all", func(t *testing.T) {
+		if got := join(clampClustersToWidth(in, 9, true)); got != "abcde" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("nonpositive_width", func(t *testing.T) {
+		if clampClustersToWidth(in, 0, true) != nil || clampClustersToWidth(in, -1, false) != nil {
+			t.Fatalf("expected nil")
+		}
+	})
+	t.Run("combining_marks_stay_with_base_and_sgr_is_closed", func(t *testing.T) {
+		cs := mk("\uFE91\u064E", "\uFE98\u064E", "\uFE9C\u064E", "\uFEA0\u064E")
+		got := clampClustersToWidth(cs, 2, true)
+		if len(got) != 2 || join(got) != "\uFE9C\u064E\uFEA0\u064E" {
+			t.Fatalf("got %q", join(got))
+		}
+		out := formatVisualClusters(got)
+		if !utf8.ValidString(out) || lipgloss.Width(out) != 2 {
+			t.Fatalf("bad output %q width %d", out, lipgloss.Width(out))
+		}
+		if !strings.HasPrefix(out, "\x1b[1m") || !strings.HasSuffix(out, "\x1b[0m") {
+			t.Fatalf("SGR not balanced: %q", out)
+		}
+		for _, r := range []rune(out) {
+			if r == 0xFFFD {
+				t.Fatalf("replacement rune in output")
+			}
+		}
+	})
+	t.Run("single_wide_cluster_is_never_split", func(t *testing.T) {
+		cs := mk("世", "界")
+		got := clampClustersToWidth(cs, 1, true)
+		if len(got) != 1 || got[0].text != "界" {
+			t.Fatalf("got %q", join(got))
 		}
 	})
 }
