@@ -60,6 +60,10 @@ var slashCommands = []slashCommand{
 		Name:        "memory",
 		Description: "List, search, or delete workspace memories (/memory [search <q> | delete <id>])",
 	},
+	{
+		Name:        "browse",
+		Description: "List browser sessions; a human lifts UNKNOWN_OUTCOME (/browse unknown <session_id> [note])",
+	},
 }
 
 // slashPalette tracks the interactive state of the command palette.

@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/amiraq1/nabd/internal/audit"
+	"github.com/amiraq1/nabd/internal/browser"
 	"github.com/amiraq1/nabd/internal/memory"
 	"github.com/amiraq1/nabd/internal/sandbox"
 	shadowstore "github.com/amiraq1/nabd/internal/shadow"
@@ -50,6 +51,11 @@ type ToolSpec struct {
 	// external code. The zero value is false, so every new tool requires
 	// approval unless its author explicitly declares it read-only.
 	ReadOnly bool
+	// HostGated marks a tool that obtains its own out-of-band human approval
+	// while it executes (the browser approval gate). Host-gated tools are never
+	// pre-approved or auto-approved and are never treated as read-only: they may
+	// only run through RunHostGated, which performs no token check of its own.
+	HostGated bool
 	// MaxOutputBytes overrides the default 4096-byte cap when > 0.
 	MaxOutputBytes int
 	Execute        func(ctx context.Context, args json.RawMessage) (string, error)
@@ -70,6 +76,7 @@ type Registry struct {
 	mcpConfig               *MCPConfig
 	reaConfig               *REAConfig
 	webConfig               *WebConfig
+	browse                  *browser.Manager
 	sandbox                 sandbox.Backend
 	allowUnsandboxedForTest bool
 }
@@ -239,12 +246,17 @@ func (r *Registry) Close() error {
 	if r.shadow != nil {
 		r.shadow.StopRetention()
 	}
+	var browseErr error
+	if r.browse != nil {
+		browseErr = r.browse.Close()
+		r.browse = nil
+	}
 	if r.root == nil {
-		return nil
+		return browseErr
 	}
 	err := r.root.Close()
 	r.root = nil
-	return err
+	return errors.Join(err, browseErr)
 }
 
 // OpenAITools returns tool definitions sorted alphabetically to preserve KV-cache.
@@ -284,6 +296,10 @@ func (r *Registry) RequiresApproval(name string) bool {
 	if !ok {
 		return true
 	}
+	if spec.HostGated {
+		// The tool performs its own approved-by-a-human check while running.
+		return false
+	}
 	return !spec.ReadOnly
 }
 
@@ -302,8 +318,18 @@ var manuallyApprovedTools = map[string]struct{}{
 // RequiresManualApproval reports whether auto-approval is refused for this
 // tool. Callers must fall back to an interactive decision instead of guessing.
 func (r *Registry) RequiresManualApproval(name string) bool {
+	if spec, ok := r.handlers[name]; ok && spec.HostGated {
+		return true
+	}
 	_, ok := manuallyApprovedTools[name]
 	return ok
+}
+
+// IsHostGated reports whether a tool obtains its own out-of-band human
+// approval while it executes.
+func (r *Registry) IsHostGated(name string) bool {
+	spec, ok := r.handlers[name]
+	return ok && spec.HostGated
 }
 
 // IsReadOnly reports whether a registered tool is marked ReadOnly.
@@ -945,6 +971,10 @@ func (r *Registry) Run(ctx context.Context, name string, rawArgs json.RawMessage
 	hash := hashBytes(rawArgs)
 	detail := r.toolDetail(name, rawArgs)
 
+	if spec.HostGated {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hash, Reason: "host approval gate required"})
+		return fmt.Sprintf("Error: tool %q requires its host approval gate; use RunHostGated", name)
+	}
 	if spec.ReadOnly {
 		_ = r.logEvent(audit.Event{Event: "requested", Tool: name, ArgsSHA256: hash, Detail: detail})
 		return r.execute(ctx, spec, name, rawArgs, hash)
@@ -988,6 +1018,25 @@ func (r *Registry) Run(ctx context.Context, name string, rawArgs json.RawMessage
 
 func isFileApprovalTool(name string) bool {
 	return name == "edit_file" || name == "create_file"
+}
+
+// RunHostGated executes a host-gated tool. Authorization happened inside the
+// tool (an explicit human decision at the browser approval gate), so there is
+// no approval token to consume here; every step is still audited.
+func (r *Registry) RunHostGated(ctx context.Context, name string, rawArgs json.RawMessage) string {
+	spec, ok := r.handlers[name]
+	if !ok {
+		return fmt.Sprintf("Error: unknown tool %q", name)
+	}
+	if !spec.HostGated {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, Reason: "tool is not host-gated"})
+		return fmt.Sprintf("Error: tool %q is not host-gated", name)
+	}
+	hash := hashBytes(rawArgs)
+	if err := r.logEvent(audit.Event{Event: "requested", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs)}); err != nil {
+		return fmt.Sprintf("Error: %v", err)
+	}
+	return r.execute(ctx, spec, name, rawArgs, hash)
 }
 
 func (r *Registry) prepareApprovalState(name string, rawArgs json.RawMessage) (*ApprovalState, error) {

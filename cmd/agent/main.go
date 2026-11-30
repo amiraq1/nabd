@@ -8,12 +8,15 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/signal"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/amiraq1/nabd/internal/browser"
 	"github.com/amiraq1/nabd/internal/llm"
 	"github.com/amiraq1/nabd/internal/tools"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -133,25 +136,29 @@ type uiModel struct {
 	pendingTools      []ToolCall
 	awaitingApproval  bool
 	pendingDisclosure *Message
-	destination       string
-	approval          approvalPreview
-	iteration         int
-	maxIterations     int
-	historyBudget     int
-	callCounts        map[string]int
-	client            llm.Client
-	requestCancel     context.CancelFunc
-	taskGen           uint64
-	lifecycle         *lifecycle
-	registry          *tools.Registry
-	status            string
-	statusBar         string
-	busy              bool
-	palette           slashPalette
-	baseHeight        int
-	provider          string
-	searchEnabled     bool
-	autoApprove       AutoApproveMode
+	// browseApproval is the pending nabd-browse human decision shown through
+	// the same awaitingApproval card. It is the only handle the TUI holds; the
+	// underlying nabdbrowse.HumanControl stays inside the host manager.
+	browseApproval *browser.ApprovalRequest
+	destination    string
+	approval       approvalPreview
+	iteration      int
+	maxIterations  int
+	historyBudget  int
+	callCounts     map[string]int
+	client         llm.Client
+	requestCancel  context.CancelFunc
+	taskGen        uint64
+	lifecycle      *lifecycle
+	registry       *tools.Registry
+	status         string
+	statusBar      string
+	busy           bool
+	palette        slashPalette
+	baseHeight     int
+	provider       string
+	searchEnabled  bool
+	autoApprove    AutoApproveMode
 	// toolQueueMode is the auto-approval mode that was in force when the
 	// current batch of tool calls was enqueued. A later mode change must not
 	// retroactively authorize a request the model already sent.
@@ -366,9 +373,9 @@ func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, a
 func (m uiModel) Init() tea.Cmd {
 	base := tea.Batch(textinput.Blink, m.textArea.Focus(), m.spinner.Tick)
 	if !m.inline {
-		return base
+		return tea.Batch(base, m.browseGateCmd())
 	}
-	return tea.Batch(base, m.startupInlinePrintCmd())
+	return tea.Batch(base, m.startupInlinePrintCmd(), m.browseGateCmd())
 }
 
 type llmResponseMsg struct {
@@ -507,6 +514,11 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.awaitingApproval && len(m.pendingTools) > 0 {
+			// A browser approval card is answered by the host manager, never by
+			// the registry: the tool is already running and blocked on the gate.
+			if m.browseApproval != nil {
+				return m, m.handleBrowseApprovalKey(strings.ToLower(msg.String()), msg.Type == tea.KeyEsc)
+			}
 			key := strings.ToLower(msg.String())
 			tc := m.pendingTools[0]
 			if key == "y" || key == "yes" {
@@ -753,6 +765,35 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.advance()
+	case browseApprovalMsg:
+		if msg.req == nil {
+			return m, m.browseGateCmd()
+		}
+		if !m.busy || len(m.pendingTools) == 0 || m.pendingDisclosure != nil || m.awaitingApproval {
+			// Nothing is waiting for this decision (cancelled turn or already
+			// pending card): fail closed and keep listening.
+			msg.req.Decide(false)
+			return m, m.browseGateCmd()
+		}
+		m.browseApproval = msg.req
+		m.awaitingApproval = true
+		m.approvalOverflowPrinted = false
+		m.approval = approvalPreview{Summary: msg.req.Summary()}
+		m.status = m.t(msgStatusApprovalRequired)
+		m.refresh()
+		if m.inline {
+			m.queueInlineApprovalOverflowPreview(m.pendingTools[0])
+		}
+		return m, nil
+	case browseApprovalClosedMsg:
+		if m.browseApproval != nil {
+			m.browseApproval.Decide(false)
+			m.browseApproval = nil
+			m.awaitingApproval = false
+			m.approval = approvalPreview{}
+			m.refresh()
+		}
+		return m, nil
 	case toolExecutedMsg:
 		if msg.gen != m.taskGen || len(m.pendingTools) == 0 || m.pendingDisclosure != nil {
 			return m, nil
@@ -772,7 +813,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			canAutoDisclose = true
 		} else if m.autoApprove == AutoApproveReadOnly && len(m.pendingTools) > 0 {
 			toolName := m.pendingTools[0].Function.Name
-			isReadOnly := m.registry.Has(toolName) && !m.registry.RequiresApproval(toolName)
+			isReadOnly := m.registry.IsReadOnly(toolName)
 			hasSecretWarnings := len(advisorySecretWarnings(msg.toolMsg.Content)) > 0
 			if isReadOnly && !hasSecretWarnings {
 				canAutoDisclose = true
@@ -1028,6 +1069,12 @@ func (m *uiModel) cancelActiveTask() {
 	m.finishRequest()
 	m.taskGen++
 	m.pendingTools = nil
+	if m.browseApproval != nil {
+		// Refuse the outstanding browser decision instead of leaving the tool
+		// blocked forever; the manager also rejects it on context cancel.
+		m.browseApproval.Decide(false)
+		m.browseApproval = nil
+	}
 	m.awaitingApproval = false
 	m.approvalOverflowPrinted = false
 	m.approval = approvalPreview{}
@@ -1306,6 +1353,9 @@ func executeToolCmd(ctx context.Context, reg *tools.Registry, tc ToolCall, appro
 			result = "Cancelled by user."
 		} else if run != nil {
 			result = run(ctx, reg, tc, approval)
+		} else if reg.IsHostGated(tc.Function.Name) {
+			// The tool obtains its own human approval while it executes.
+			result = reg.RunHostGated(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 		} else if approval != nil {
 			result = reg.RunApproved(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments), *approval)
 		} else {
@@ -1480,6 +1530,8 @@ func (m uiModel) executeLocalCommandState(input string) (tea.Model, tea.Cmd) {
 			return m.handleRememberCommand(cmdArgs)
 		case "memory":
 			return m.handleMemoryCommand(cmdArgs)
+		case "browse":
+			return m.handleBrowseCommand(cmdArgs)
 		}
 		if strings.EqualFold(cmdName, "remember") {
 			return m.handleRememberCommand(cmdArgs)
@@ -2013,6 +2065,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to init tools: %v\n", err)
 		os.Exit(1)
 	}
+	// Browser sessions stay guarded by the library: every mutating action is
+	// approved by a human through the TUI card, and the audit trail lives in
+	// .nabd/browse-audit (0700). A failure here only disables browsing.
+	if err := reg.EnableBrowse(browser.Config{Workspace: cwd}); err != nil {
+		fmt.Fprintf(os.Stderr, "Browser tools disabled: %v\n", err)
+	}
 	// External execution stays disabled unless a user-configured MCP allowlist
 	// exists and the isolation backend proves its restrictions at startup.
 	if err := reg.EnableExecution(context.Background()); err != nil {
@@ -2051,7 +2109,18 @@ func main() {
 	model.setKeySource(keySource)
 	model.setInlineMode(inline)
 	p := tea.NewProgram(model, programInputOptionsWithArgs(os.Args[1:], os.Stdin, ttyOut, os.Getenv)...)
+	// SIGINT/SIGTERM quit through the normal UI path so open browser sessions
+	// are closed (and their audit logs sealed) instead of dying with the process.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		if _, ok := <-signals; ok {
+			p.Quit()
+		}
+	}()
 	_, runErr := p.Run()
+	signal.Stop(signals)
+	close(signals)
 	model.lifecycle.stop()
 	if !model.lifecycle.wait(5 * time.Second) {
 		fmt.Fprintln(os.Stderr, "Timed out waiting for active commands to stop")

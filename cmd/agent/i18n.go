@@ -151,6 +151,7 @@ const (
 	msgSlashDescSkill      uiMsgKey = "slash.desc.skill"
 	msgSlashDescRemember   uiMsgKey = "slash.desc.remember"
 	msgSlashDescMemory     uiMsgKey = "slash.desc.memory"
+	msgSlashDescBrowse     uiMsgKey = "slash.desc.browse"
 	msgSlashProjectPrefix  uiMsgKey = "slash.project_prefix"
 	msgSlashHintWide       uiMsgKey = "slash.hint.wide"
 	msgSlashHintWideASCII  uiMsgKey = "slash.hint.wide.ascii"
@@ -402,6 +403,7 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgSlashDescSkill:      "Load a project skill on demand (/skill <name> [args])",
 		msgSlashDescRemember:   "Save a workspace memory (/remember [kind:] <text>)",
 		msgSlashDescMemory:     "List, search, or delete workspace memories (/memory [search <q> | delete <id>])",
+		msgSlashDescBrowse:     "List browser sessions; a human lifts UNKNOWN_OUTCOME (/browse unknown <session_id> [note])",
 		msgSlashProjectPrefix:  "[project] ",
 		msgSlashHintWide:       "↑/↓ select · Tab complete · Enter run · Esc close",
 		msgSlashHintWideASCII:  "Up/Down select · Tab complete · Enter run · Esc close",
@@ -645,6 +647,7 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgSlashDescSkill:      "تحميل مهارة مشروع عند الطلب (/skill <name> [args])",
 		msgSlashDescRemember:   "حفظ ذاكرة لمساحة العمل (/remember [kind:] <text>)",
 		msgSlashDescMemory:     "عرض أو بحث أو حذف ذكريات مساحة العمل (/memory [search <q> | delete <id>])",
+		msgSlashDescBrowse:     "عرض جلسات التصفح؛ يرفع الإنسان قفل UNKNOWN_OUTCOME (/browse unknown <session_id> [note])",
 		msgSlashProjectPrefix:  "[مشروع] ",
 		msgSlashHintWide:       "↑/↓ اختيار · Tab إكمال · Enter تنفيذ · Esc إغلاق",
 		msgSlashHintWideASCII:  "Up/Down اختيار | Tab إكمال | Enter تنفيذ | Esc إغلاق",
@@ -832,6 +835,7 @@ var slashDescKeys = map[string]uiMsgKey{
 	"skill":    msgSlashDescSkill,
 	"remember": msgSlashDescRemember,
 	"memory":   msgSlashDescMemory,
+	"browse":   msgSlashDescBrowse,
 }
 
 func tr(lang uiLang, key uiMsgKey) string {

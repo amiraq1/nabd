@@ -1,8 +1,9 @@
 module github.com/amiraq1/nabd
 
-go 1.26.11
+go 1.27
 
 require (
+	github.com/amiraq1/nabd-browse v0.1.1-alpha
 	github.com/charmbracelet/bubbles v0.18.0
 	github.com/charmbracelet/bubbletea v0.26.6
 	github.com/charmbracelet/lipgloss v0.11.0
