@@ -940,7 +940,7 @@ func TestArabicClampClustersToWidthSide(t *testing.T) {
 		if !strings.HasPrefix(out, "\x1b[1m") || !strings.HasSuffix(out, "\x1b[0m") {
 			t.Fatalf("SGR not balanced: %q", out)
 		}
-		for _, r := range []rune(out) {
+		for _, r := range out {
 			if r == 0xFFFD {
 				t.Fatalf("replacement rune in output")
 			}
