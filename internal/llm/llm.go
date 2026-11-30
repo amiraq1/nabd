@@ -118,6 +118,10 @@ type Response struct {
 	Message      Message
 	FinishReason string
 	Usage        Usage
+	// StreamDowngraded is set by ChatStream when the provider rejected the
+	// streaming request and this reply came from a plain Chat call instead.
+	// Streaming is then disabled on that client for the rest of the session.
+	StreamDowngraded bool
 }
 
 // Client is the interface the agent loop depends on.
