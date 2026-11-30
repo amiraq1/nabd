@@ -73,7 +73,9 @@ type Backend interface {
 	Close() error
 	Goto(ctx context.Context, rawURL string, opts ...nabdbrowse.CallOption) (*nabdbrowse.GotoResult, error)
 	Snapshot(ctx context.Context) (*nabdbrowse.Snapshot, error)
+	SnapshotWithOptions(ctx context.Context, opts nabdbrowse.SnapshotOptions) (*nabdbrowse.Snapshot, error)
 	Extract(ctx context.Context) (*nabdbrowse.ExtractResult, error)
+	ExtractWithOptions(ctx context.Context, opts nabdbrowse.ExtractOptions) (*nabdbrowse.ExtractResult, error)
 	Click(ctx context.Context, ref nabdbrowse.Ref, opts ...nabdbrowse.CallOption) (*nabdbrowse.ActionResult, error)
 	Fill(ctx context.Context, ref nabdbrowse.Ref, value string, opts ...nabdbrowse.CallOption) (*nabdbrowse.ActionResult, error)
 	FillForm(ctx context.Context, snap *nabdbrowse.Snapshot, fields []nabdbrowse.FillFormField, opts ...nabdbrowse.CallOption) (*nabdbrowse.FillFormResult, error)
@@ -484,11 +486,17 @@ func (m *Manager) Goto(ctx context.Context, sessionID, rawURL, intent string) (*
 // Snapshot captures a fresh accessibility snapshot and remembers it, because
 // refs can only be constructed from the snapshot that produced them.
 func (m *Manager) Snapshot(ctx context.Context, sessionID string) (*nabdbrowse.Snapshot, error) {
+	return m.SnapshotWithOptions(ctx, sessionID, nabdbrowse.SnapshotOptions{})
+}
+
+// SnapshotWithOptions captures a snapshot with library options (for example
+// InteractiveOnly) and remembers it for ref binding.
+func (m *Manager) SnapshotWithOptions(ctx context.Context, sessionID string, opts nabdbrowse.SnapshotOptions) (*nabdbrowse.Snapshot, error) {
 	h, err := m.lookup(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := h.session.Snapshot(ctx)
+	snap, err := h.session.SnapshotWithOptions(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -496,13 +504,39 @@ func (m *Manager) Snapshot(ctx context.Context, sessionID string) (*nabdbrowse.S
 	return snap, nil
 }
 
-// Extract returns sanitized readable items; it never evaluates JavaScript.
+// Extract returns sanitized readable items in plain text; it never evaluates
+// JavaScript.
 func (m *Manager) Extract(ctx context.Context, sessionID string) (*nabdbrowse.ExtractResult, error) {
+	return m.ExtractWithOptions(ctx, sessionID, nabdbrowse.ExtractOptions{Format: nabdbrowse.ExtractFormatText})
+}
+
+// ExtractWithOptions returns sanitized readable items in the requested format.
+// The format is validated here, before the request reaches the browser.
+func (m *Manager) ExtractWithOptions(ctx context.Context, sessionID string, opts nabdbrowse.ExtractOptions) (*nabdbrowse.ExtractResult, error) {
+	format, err := NormalizeExtractFormat(string(opts.Format))
+	if err != nil {
+		return nil, err
+	}
 	h, err := m.lookup(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	return h.session.Extract(ctx)
+	opts.Format = format
+	return h.session.ExtractWithOptions(ctx, opts)
+}
+
+// NormalizeExtractFormat validates a model-facing format name. "text" is the
+// default; "markdown" is the only other supported format and everything else
+// is refused explicitly rather than guessed at.
+func NormalizeExtractFormat(name string) (nabdbrowse.ExtractFormat, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", string(nabdbrowse.ExtractFormatText):
+		return nabdbrowse.ExtractFormatText, nil
+	case string(nabdbrowse.ExtractFormatMarkdown):
+		return nabdbrowse.ExtractFormatMarkdown, nil
+	default:
+		return "", fmt.Errorf("browser: unsupported extract format %q (use \"text\" or \"markdown\")", name)
+	}
 }
 
 // Click clicks the ref from the latest snapshot.

@@ -1,9 +1,12 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +31,10 @@ type fakeBackend struct {
 	unknownClicks bool
 	closed        bool
 	lastFill      string
+
+	lastSnapshotOpts nabdbrowse.SnapshotOptions
+	lastExtractOpts  nabdbrowse.ExtractOptions
+	extractCalls     int
 }
 
 func (f *fakeBackend) ID() string            { return f.id }
@@ -52,8 +59,15 @@ func (f *fakeBackend) Goto(context.Context, string, ...nabdbrowse.CallOption) (*
 	return &nabdbrowse.GotoResult{URL: "https://example.test/", Title: "Example", Generation: 1, UntrustedData: true}, nil
 }
 
-func (f *fakeBackend) Snapshot(context.Context) (*nabdbrowse.Snapshot, error) {
-	return &nabdbrowse.Snapshot{
+func (f *fakeBackend) Snapshot(ctx context.Context) (*nabdbrowse.Snapshot, error) {
+	return f.SnapshotWithOptions(ctx, nabdbrowse.SnapshotOptions{})
+}
+
+func (f *fakeBackend) SnapshotWithOptions(_ context.Context, opts nabdbrowse.SnapshotOptions) (*nabdbrowse.Snapshot, error) {
+	f.mu.Lock()
+	f.lastSnapshotOpts = opts
+	f.mu.Unlock()
+	snap := &nabdbrowse.Snapshot{
 		SchemaVersion: 1,
 		SessionID:     f.id,
 		TargetID:      "target_" + f.id,
@@ -66,12 +80,30 @@ func (f *fakeBackend) Snapshot(context.Context) (*nabdbrowse.Snapshot, error) {
 			{Ref: 1, Role: "button", Name: "Submit"},
 			{Ref: 2, Role: "textbox", Name: "Email"},
 		},
-	}, nil
+	}
+	if opts.InteractiveOnly {
+		snap.FilteredCount = len(snap.Nodes) - 1
+		snap.Nodes = snap.Nodes[:1]
+	}
+	return snap, nil
 }
 
-func (f *fakeBackend) Extract(context.Context) (*nabdbrowse.ExtractResult, error) {
-	return &nabdbrowse.ExtractResult{URL: "https://example.test/", Title: "Example", UntrustedData: true,
-		Items: []nabdbrowse.ExtractItem{{Ref: 1, Role: "heading", Name: "Welcome"}}}, nil
+func (f *fakeBackend) Extract(ctx context.Context) (*nabdbrowse.ExtractResult, error) {
+	return f.ExtractWithOptions(ctx, nabdbrowse.ExtractOptions{Format: nabdbrowse.ExtractFormatText})
+}
+
+func (f *fakeBackend) ExtractWithOptions(_ context.Context, opts nabdbrowse.ExtractOptions) (*nabdbrowse.ExtractResult, error) {
+	f.mu.Lock()
+	f.lastExtractOpts = opts
+	f.extractCalls++
+	f.mu.Unlock()
+	res := &nabdbrowse.ExtractResult{URL: "https://example.test/", Title: "Example", UntrustedData: true,
+		Format: string(opts.Format),
+		Items:  []nabdbrowse.ExtractItem{{Ref: 1, Role: "heading", Name: "Welcome"}}}
+	if opts.Format == nabdbrowse.ExtractFormatMarkdown {
+		res.Markdown = "# Welcome"
+	}
+	return res, nil
 }
 
 func (f *fakeBackend) Click(context.Context, nabdbrowse.Ref, ...nabdbrowse.CallOption) (*nabdbrowse.ActionResult, error) {
@@ -488,5 +520,97 @@ func TestCancelledApprovalRejectsThePendingRequest(t *testing.T) {
 	defer backend.mu.Unlock()
 	if backend.rejectedID != "apr_1" {
 		t.Fatalf("cancelled approval was not rejected: %q", backend.rejectedID)
+	}
+}
+
+func TestSnapshotForwardsInteractiveOnly(t *testing.T) {
+	backend := &fakeBackend{id: "s7"}
+	mgr := newFakeManager(t, backend)
+	defer mgr.Close()
+	sessionID := startFakeSession(t, mgr)
+
+	snap, err := mgr.SnapshotWithOptions(context.Background(), sessionID, nabdbrowse.SnapshotOptions{InteractiveOnly: true})
+	if err != nil {
+		t.Fatalf("SnapshotWithOptions: %v", err)
+	}
+	backend.mu.Lock()
+	got := backend.lastSnapshotOpts
+	backend.mu.Unlock()
+	if !got.InteractiveOnly {
+		t.Fatalf("interactive_only was not forwarded to the browser: %+v", got)
+	}
+	if snap.FilteredCount != 1 {
+		t.Fatalf("filtered_count = %d, want 1", snap.FilteredCount)
+	}
+	if len(snap.Nodes) != 1 {
+		t.Fatalf("interactive_only returned %d nodes, want 1", len(snap.Nodes))
+	}
+	// The filtered snapshot stays cached, so refs still bind to it.
+	h, err := mgr.lookup(sessionID)
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if _, err := mgr.requireSnapshot(h, snap.SnapshotID); err != nil {
+		t.Fatalf("filtered snapshot was not cached for ref binding: %v", err)
+	}
+}
+
+func TestExtractForwardsMarkdownFormat(t *testing.T) {
+	backend := &fakeBackend{id: "s8"}
+	mgr := newFakeManager(t, backend)
+	defer mgr.Close()
+	sessionID := startFakeSession(t, mgr)
+
+	res, err := mgr.ExtractWithOptions(context.Background(), sessionID, nabdbrowse.ExtractOptions{Format: nabdbrowse.ExtractFormatMarkdown})
+	if err != nil {
+		t.Fatalf("ExtractWithOptions: %v", err)
+	}
+	backend.mu.Lock()
+	got := backend.lastExtractOpts
+	backend.mu.Unlock()
+	if got.Format != nabdbrowse.ExtractFormatMarkdown {
+		t.Fatalf("format was not forwarded to the browser: %q", got.Format)
+	}
+	if res.Format != "markdown" || res.Markdown == "" {
+		t.Fatalf("expected markdown output, got format=%q markdown=%q", res.Format, res.Markdown)
+	}
+
+	// The default stays plain text.
+	res, err = mgr.Extract(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if res.Format != "text" {
+		t.Fatalf("default extract format = %q, want text", res.Format)
+	}
+}
+
+func TestExtractRejectsUnsupportedFormat(t *testing.T) {
+	backend := &fakeBackend{id: "s9"}
+	mgr := newFakeManager(t, backend)
+	defer mgr.Close()
+	sessionID := startFakeSession(t, mgr)
+
+	for _, format := range []string{"html", "markdownx", "application/json"} {
+		_, err := mgr.ExtractWithOptions(context.Background(), sessionID, nabdbrowse.ExtractOptions{Format: nabdbrowse.ExtractFormat(format)})
+		if err == nil || !strings.Contains(err.Error(), "unsupported extract format") {
+			t.Fatalf("format %q returned %v, want an explicit rejection", format, err)
+		}
+	}
+	backend.mu.Lock()
+	calls := backend.extractCalls
+	backend.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("invalid formats reached the browser %d times", calls)
+	}
+}
+
+func TestEmbeddedSkillMarkdownMatchesRepoFile(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("..", "..", ".agents", "skills", "nabd-browse", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read SKILL.md: %v", err)
+	}
+	if got := []byte(nabdbrowse.SkillMarkdown()); !bytes.Equal(got, want) {
+		t.Fatalf(".agents/skills/nabd-browse/SKILL.md is not byte-identical to nabdbrowse.SkillMarkdown() (file %d bytes, library %d bytes)", len(want), len(got))
 	}
 }

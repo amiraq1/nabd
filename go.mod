@@ -3,7 +3,7 @@ module github.com/amiraq1/nabd
 go 1.27
 
 require (
-	github.com/amiraq1/nabd-browse v0.1.2-alpha
+	github.com/amiraq1/nabd-browse v0.2.0-alpha
 	github.com/charmbracelet/bubbles v0.18.0
 	github.com/charmbracelet/bubbletea v0.26.6
 	github.com/charmbracelet/lipgloss v0.11.0
