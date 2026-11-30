@@ -43,7 +43,11 @@ func (b *tuiFakeBackend) Close() error {
 	return nil
 }
 
-func (b *tuiFakeBackend) Snapshot(context.Context) (*nabdbrowse.Snapshot, error) {
+func (b *tuiFakeBackend) Snapshot(ctx context.Context) (*nabdbrowse.Snapshot, error) {
+	return b.SnapshotWithOptions(ctx, nabdbrowse.SnapshotOptions{})
+}
+
+func (b *tuiFakeBackend) SnapshotWithOptions(_ context.Context, _ nabdbrowse.SnapshotOptions) (*nabdbrowse.Snapshot, error) {
 	return &nabdbrowse.Snapshot{
 		SchemaVersion: 1,
 		SessionID:     b.id,
@@ -60,9 +64,18 @@ func (b *tuiFakeBackend) Snapshot(context.Context) (*nabdbrowse.Snapshot, error)
 	}, nil
 }
 
-func (b *tuiFakeBackend) Extract(context.Context) (*nabdbrowse.ExtractResult, error) {
-	return &nabdbrowse.ExtractResult{URL: "https://example.test/", Title: "Example", UntrustedData: true,
-		Items: []nabdbrowse.ExtractItem{{Ref: 1, Role: "heading", Name: "Welcome"}}}, nil
+func (b *tuiFakeBackend) Extract(ctx context.Context) (*nabdbrowse.ExtractResult, error) {
+	return b.ExtractWithOptions(ctx, nabdbrowse.ExtractOptions{Format: nabdbrowse.ExtractFormatText})
+}
+
+func (b *tuiFakeBackend) ExtractWithOptions(_ context.Context, opts nabdbrowse.ExtractOptions) (*nabdbrowse.ExtractResult, error) {
+	res := &nabdbrowse.ExtractResult{URL: "https://example.test/", Title: "Example", UntrustedData: true,
+		Format: string(opts.Format),
+		Items:  []nabdbrowse.ExtractItem{{Ref: 1, Role: "heading", Name: "Welcome"}}}
+	if opts.Format == nabdbrowse.ExtractFormatMarkdown {
+		res.Markdown = "# Welcome"
+	}
+	return res, nil
 }
 
 func (b *tuiFakeBackend) Click(context.Context, nabdbrowse.Ref, ...nabdbrowse.CallOption) (*nabdbrowse.ActionResult, error) {

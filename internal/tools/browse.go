@@ -120,16 +120,22 @@ func (r *Registry) registerBrowseTools() {
 		},
 		"browser_snapshot": {
 			Name:           "browser_snapshot",
-			Description:    "Capture the current sanitized JSON accessibility tree snapshot. Refs are only valid for the snapshot_id returned here. " + browseContract,
-			Parameters:     json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string","minLength":1,"description":"Target session ID."}},"required":["session_id"],"additionalProperties":false}`),
+			Description:    "Capture the current sanitized JSON accessibility tree snapshot. Refs are only valid for the snapshot_id returned here. Set interactive_only to keep only actionable nodes; filtered_count reports how many nodes were removed. " + browseContract,
+			Parameters:     json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string","minLength":1,"description":"Target session ID."},"interactive_only":{"type":"boolean","description":"Keep only interactive nodes (default false)."}},"required":["session_id"],"additionalProperties":false}`),
 			ReadOnly:       true,
 			MaxOutputBytes: browseSnapshotMaxBytes,
 			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-				id, err := browseSessionID(args, "browser_snapshot")
-				if err != nil {
-					return "", err
+				var p struct {
+					SessionID       string `json:"session_id"`
+					InteractiveOnly bool   `json:"interactive_only"`
 				}
-				snap, err := r.browse.Snapshot(ctx, id)
+				if err := decodeStrictJSONObject(args, &p); err != nil {
+					return "", fmt.Errorf("invalid browser_snapshot arguments: %w", err)
+				}
+				if strings.TrimSpace(p.SessionID) == "" {
+					return "", errors.New("session_id is required")
+				}
+				snap, err := r.browse.SnapshotWithOptions(ctx, p.SessionID, nabdbrowse.SnapshotOptions{InteractiveOnly: p.InteractiveOnly})
 				if err != nil {
 					return "", browseErr(err)
 				}
@@ -138,16 +144,26 @@ func (r *Registry) registerBrowseTools() {
 		},
 		"browser_extract": {
 			Name:           "browser_extract",
-			Description:    "Extract sanitized readable text items from the accessibility tree without JavaScript evaluation. Remains available while mutations are locked. " + browseContract,
-			Parameters:     json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string","minLength":1,"description":"Target session ID."}},"required":["session_id"],"additionalProperties":false}`),
+			Description:    "Extract sanitized readable text from the accessibility tree without JavaScript evaluation. format is text (default) or markdown. Remains available while mutations are locked. " + browseContract,
+			Parameters:     json.RawMessage(`{"type":"object","properties":{"session_id":{"type":"string","minLength":1,"description":"Target session ID."},"format":{"type":"string","enum":["text","markdown"],"description":"Output format (default text)."}},"required":["session_id"],"additionalProperties":false}`),
 			ReadOnly:       true,
 			MaxOutputBytes: browseExtractMaxBytes,
 			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-				id, err := browseSessionID(args, "browser_extract")
+				var p struct {
+					SessionID string `json:"session_id"`
+					Format    string `json:"format"`
+				}
+				if err := decodeStrictJSONObject(args, &p); err != nil {
+					return "", fmt.Errorf("invalid browser_extract arguments: %w", err)
+				}
+				if strings.TrimSpace(p.SessionID) == "" {
+					return "", errors.New("session_id is required")
+				}
+				format, err := browser.NormalizeExtractFormat(p.Format)
 				if err != nil {
 					return "", err
 				}
-				res, err := r.browse.Extract(ctx, id)
+				res, err := r.browse.ExtractWithOptions(ctx, p.SessionID, nabdbrowse.ExtractOptions{Format: format})
 				if err != nil {
 					return "", browseErr(err)
 				}
