@@ -175,6 +175,16 @@ type uiModel struct {
 	projectCtx          projectContextSnapshot
 	cache               cacheStats
 
+	// Live streaming state. streamText is display-only and never enters
+	// messages; the committed reply arrives later as llmResponseMsg.
+	streamEnabled bool
+	streamBox     *streamMailbox
+	streamReqID   uint64
+	streamText    string
+	streamClipped bool
+	streamChars   int
+	streamBase    *streamBaseCache
+
 	// UI-only turn timer state; never sent to the LLM or stored in messages/audit logs.
 	// Measures total wall-clock elapsed turn duration (including network, tools, and user approvals).
 	nowFn               func() time.Time
@@ -344,6 +354,7 @@ func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, a
 		workspace:     workspace,
 		sandboxProven: sandboxProven,
 		lifecycle:     newLifecycle(),
+		streamEnabled: true,
 		textInput:     ti,
 		textArea:      ta,
 		spinner:       sp,
@@ -382,6 +393,10 @@ type llmResponseMsg struct {
 	gen          uint64
 	assistantMsg Message
 	usage        llm.Usage
+	// reqID identifies the streaming request that produced this reply (0 for
+	// non-streaming). downgraded reports that the provider rejected streaming.
+	reqID      uint64
+	downgraded bool
 }
 type toolExecutedMsg struct {
 	gen     uint64
@@ -390,6 +405,11 @@ type toolExecutedMsg struct {
 type errorMsg struct {
 	gen uint64
 	err error
+	// reqID is set for streaming requests. partial holds the sanitized text
+	// shown before the stream broke, so it can be kept as a local notice.
+	reqID          uint64
+	partial        string
+	partialClipped bool
 }
 type clipboardResultMsg struct {
 	gen           uint64
@@ -705,12 +725,19 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.inline && m.awaitingApproval && len(m.pendingTools) > 0 {
 			m.queueInlineApprovalOverflowPreview(m.pendingTools[0])
 		}
+	case streamTickMsg:
+		return m.handleStreamTick(msg)
 	case llmResponseMsg:
-		if msg.gen != m.taskGen {
+		if msg.gen != m.taskGen || (msg.reqID != 0 && msg.reqID != m.streamReqID) {
 			return m, nil
 		}
 		m.finishRequest()
+		m.clearStream()
 		m.cache.observe(msg.usage)
+		if msg.downgraded {
+			m.streamEnabled = false
+			m.messages = append(m.messages, Message{Role: "local", Content: m.t(msgStreamFallbackNotice)})
+		}
 		m.messages = append(m.messages, msg.assistantMsg)
 		m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 		m.iteration++
@@ -838,11 +865,18 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshDisclosure()
 		return m, nil
 	case errorMsg:
-		if msg.gen != m.taskGen {
+		if msg.gen != m.taskGen || (msg.reqID != 0 && msg.reqID != m.streamReqID) {
 			return m, nil
 		}
 		m.cancelActiveTask()
 		m.status = m.t(msgStatusError)
+		if msg.partial != "" {
+			partial := msg.partial
+			if msg.partialClipped {
+				partial = "…\n" + partial
+			}
+			m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgStreamPartial, partial)})
+		}
 		m.messages = append(m.messages, Message{Role: "error", Content: msg.err.Error()})
 		m.refresh()
 		return m, nil
@@ -1067,6 +1101,7 @@ func (m *uiModel) finishRequest() {
 
 func (m *uiModel) cancelActiveTask() {
 	m.finishRequest()
+	m.clearStream()
 	m.taskGen++
 	m.pendingTools = nil
 	if m.browseApproval != nil {
@@ -1104,6 +1139,9 @@ func (m uiModel) startLLM() (tea.Model, tea.Cmd) {
 			Content: m.tf(msgProjectRulesOmitted, m.projectCtx.RulesFile),
 		})
 		m.refresh()
+	}
+	if sc, ok := m.streamClient(); ok {
+		return m.startStream(sc, ctx, gen, llm.Request{Messages: snapshot, Tools: m.registry.OpenAITools()})
 	}
 	return m, m.lifecycle.wrap(callLLMCmdPrepared(m.client, m.registry.OpenAITools(), snapshot, ctx, gen))
 }
@@ -1188,6 +1226,11 @@ func (m *uiModel) refresh() {
 	content := renderMessages(m.messages, m.viewport.Width, m.expandLastTool)
 	if content != "" {
 		content += "\n\n"
+	}
+	if m.streamActive() {
+		if block := m.altStreamBlock(); block != "" {
+			content += block + "\n\n"
+		}
 	}
 	m.viewport.SetContent(content)
 	m.viewport.GotoBottom()
@@ -2053,6 +2096,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
 		os.Exit(2)
 	}
+	streamOn, err := streamingEnabled(os.Args[1:], os.Getenv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+		os.Exit(2)
+	}
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -2106,6 +2154,7 @@ func main() {
 	lang := resolveUILang(os.Args[1:], os.Getenv)
 	model := initialModelWithLang(reg, client, lang, autoMode)
 	model.ttyWriter = ttyOut
+	model.streamEnabled = streamOn
 	model.setKeySource(keySource)
 	model.setInlineMode(inline)
 	p := tea.NewProgram(model, programInputOptionsWithArgs(os.Args[1:], os.Stdin, ttyOut, os.Getenv)...)

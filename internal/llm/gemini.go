@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +23,11 @@ type GeminiClient struct {
 	resolver    loopbackResolver
 	sleep       func(context.Context, time.Duration) error
 	backoffBase time.Duration
+
+	// Streaming state (see gemini_stream.go).
+	streamHTTP     *http.Client
+	streamMaxTotal time.Duration
+	noStream       atomic.Bool
 }
 
 // NewGeminiClient creates a client configured for the Gemini REST API.
@@ -48,6 +54,7 @@ func NewGeminiClient(cfg Config) *GeminiClient {
 		backoffBase: 500 * time.Millisecond,
 	}
 	c.httpClient = newLLMHTTPClient(cfg.BaseURL, cfg.Timeout, func() loopbackResolver { return c.resolver })
+	c.streamHTTP = newStreamHTTPClient(cfg.BaseURL, cfg.Timeout, func() loopbackResolver { return c.resolver })
 	return c
 }
 

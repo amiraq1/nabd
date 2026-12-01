@@ -35,6 +35,24 @@ func (l *lifecycle) wrap(cmd tea.Cmd) tea.Cmd {
 		return cmd()
 	}
 }
+
+// start runs fn on its own goroutine and counts it in the shutdown wait group.
+// It reports false, without running fn, once shutdown has begun.
+func (l *lifecycle) start(fn func()) bool {
+	l.mu.Lock()
+	if l.closing {
+		l.mu.Unlock()
+		return false
+	}
+	l.wg.Add(1)
+	l.mu.Unlock()
+	go func() {
+		defer l.wg.Done()
+		fn()
+	}()
+	return true
+}
+
 func (l *lifecycle) stop() {
 	l.mu.Lock()
 	if !l.closing {
