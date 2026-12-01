@@ -197,6 +197,11 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 	if err := tmpFile.Chmod(perm); err != nil {
 		return fmt.Errorf("setting permissions on %s: %w", tmpPath, err)
 	}
+	// Windows ignores POSIX mode bits; restrict the NTFS ACL so the file
+	// passes the same private-file check applied when it is read back.
+	if err := safefs.HardenPrivateFile(tmpPath); err != nil {
+		return fmt.Errorf("restricting access to %s: %w", tmpPath, err)
+	}
 
 	if _, err := tmpFile.Write(data); err != nil {
 		return fmt.Errorf("writing to %s: %w", tmpPath, err)

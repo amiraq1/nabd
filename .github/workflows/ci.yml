@@ -102,6 +102,13 @@ jobs:
       - name: go race test (short)
         run: go test -race -short ./... -count=1 -p 2
 
+      # The dev-bypass build weakens browser egress/sandbox checks and exists
+      # only for Termux/PRoot development. Its own tests must keep running so the
+      # tagged code does not rot, and the release artifacts below are checked to
+      # confirm they were built without the tag.
+      - name: go test (nbrowse_dev_bypass tag, test-only)
+        run: go test -tags nbrowse_dev_bypass ./internal/browser/... -count=1
+
       # A skipped sandbox or go_verify-integration test is not a pass.
       - name: prove isolation (fails on skip)
         run: |
@@ -175,6 +182,22 @@ jobs:
           set -euo pipefail
           go build ./...
           go build -trimpath -ldflags="-s -w" -o "$DIST/nabdcoder-windows-amd64.exe" ./cmd/agent
+
+      - name: release binaries must not carry the dev-bypass build tag
+        run: |
+          set -euo pipefail
+          checked=0
+          for bin in "$DIST"/*; do
+            [ -f "$bin" ] || continue
+            meta="$(go version -m "$bin")"
+            if grep -q 'nbrowse_dev_bypass' <<<"$meta"; then
+              echo "::error::$bin was built with nbrowse_dev_bypass"
+              exit 1
+            fi
+            checked=$((checked + 1))
+          done
+          test "$checked" -gt 0
+          echo "checked $checked binaries"
 
       # A partial build must never look complete: every expected output is
       # checked before the manifest is written, the manifest uses a fixed order
