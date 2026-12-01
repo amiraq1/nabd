@@ -158,9 +158,9 @@ func readSavedKey(path string) (string, error) {
 		case errors.Is(err, safefs.ErrTooLarge):
 			return "", fmt.Errorf("insecure key file: file size exceeds %d bytes limit: %s", maxKeyFileSize, path)
 		case errors.Is(err, safefs.ErrPermission):
-			return "", fmt.Errorf("insecure key file permissions for %s; permissions must be 0600 or stricter (%w)", path, err)
+			return "", fmt.Errorf("insecure key file permissions for %s; permissions must be 0600 or stricter (%w)\nTo fix: %s", path, err, safefs.PermissionHint(path))
 		case errors.Is(err, safefs.ErrOwner):
-			return "", fmt.Errorf("insecure key file owner for %s: %w", path, err)
+			return "", fmt.Errorf("insecure key file owner for %s: %w\nTo fix: %s", path, err, safefs.PermissionHint(path))
 		default:
 			return "", err
 		}
@@ -215,11 +215,19 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("closing %s: %w", tmpPath, err)
 	}
 
-	if runtime.GOOS == "windows" {
-		_ = os.Remove(targetPath)
-	}
+	// os.Rename replaces an existing target atomically (MoveFileEx with
+	// MOVEFILE_REPLACE_EXISTING on Windows). Removing the target first would
+	// open a window with no file at all, and a crash inside it would lose the
+	// key, so removal is only a fallback for a target held open without
+	// FILE_SHARE_DELETE.
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
+		}
+		_ = os.Remove(targetPath)
+		if err2 := os.Rename(tmpPath, targetPath); err2 != nil {
+			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err2)
+		}
 	}
 
 	cleanup = false
@@ -289,9 +297,9 @@ func loadSavedConfig(configDir string) (SavedConfig, error) {
 		case errors.Is(err, safefs.ErrTooLarge):
 			return cfg, fmt.Errorf("config file exceeds 65536 bytes limit: %s", path)
 		case errors.Is(err, safefs.ErrPermission):
-			return cfg, fmt.Errorf("insecure config file permissions for %s; permissions must be 0600 or stricter (%w)", path, err)
+			return cfg, fmt.Errorf("insecure config file permissions for %s; permissions must be 0600 or stricter (%w)\nTo fix: %s", path, err, safefs.PermissionHint(path))
 		case errors.Is(err, safefs.ErrOwner):
-			return cfg, fmt.Errorf("insecure config file owner for %s: %w", path, err)
+			return cfg, fmt.Errorf("insecure config file owner for %s: %w\nTo fix: %s", path, err, safefs.PermissionHint(path))
 		default:
 			return cfg, err
 		}

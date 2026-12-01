@@ -376,9 +376,9 @@ func readAPIKeyFile(path string) (string, error) {
 		case errors.Is(err, safefs.ErrTooLarge):
 			return "", fmt.Errorf("NABD_API_KEY_FILE exceeds maximum size of 4KiB (%w)", err)
 		case errors.Is(err, safefs.ErrPermission):
-			return "", fmt.Errorf("NABD_API_KEY_FILE permissions are too open (must be 0600 or less): %w", err)
+			return "", fmt.Errorf("NABD_API_KEY_FILE permissions are too open (must be 0600 or less): %w\nTo fix: %s", err, safefs.PermissionHint(path))
 		case errors.Is(err, safefs.ErrOwner):
-			return "", fmt.Errorf("NABD_API_KEY_FILE owner invalid: %w", err)
+			return "", fmt.Errorf("NABD_API_KEY_FILE owner invalid: %w\nTo fix: %s", err, safefs.PermissionHint(path))
 		default:
 			return "", fmt.Errorf("read NABD_API_KEY_FILE: %w", err)
 		}
