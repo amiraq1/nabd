@@ -131,13 +131,27 @@ func extractHTMLText(raw string) (title string, text string) {
 
 	n := len(raw)
 	i := 0
+	// Every failed forward search (an unclosed tag, declaration or comment)
+	// costs a scan to the end of the input. Without a bound, n such markers
+	// make the extractor quadratic: a 512 KiB page of "<a <a <a ..." took
+	// minutes. work counts bytes scanned by failed searches; once it exceeds the
+	// budget the rest of the document is dropped, which is safe because the
+	// output is a bounded excerpt of untrusted text anyway.
+	work := 0
+	budget := htmlWorkBudgetFactor*n + htmlWorkBudgetFloor
 	for i < n {
+		if work > budget {
+			break
+		}
 		// Inside a skipped block, advance until the matching closing tag.
 		if skipTag != "" {
 			if raw[i] == '<' && i+1 < n {
 				// For nestable elements (svg, template), track nested opening tags.
 				if (skipTag == "svg" || skipTag == "template") && isASCIIAlpha(raw[i+1]) {
 					endIdx, tagName, selfClosing, foundClose := scanTag(raw, i)
+					if !foundClose {
+						work += n - i
+					}
 					if foundClose {
 						if tagName == skipTag && !selfClosing {
 							skipDepth++
@@ -148,6 +162,9 @@ func extractHTMLText(raw string) (title string, text string) {
 				}
 				if i+2 < n && raw[i+1] == '/' && isASCIIAlpha(raw[i+2]) {
 					endIdx, tagName, _, foundClose := scanTag(raw, i)
+					if !foundClose {
+						work += n - i
+					}
 					if foundClose {
 						if tagName == "/"+skipTag {
 							skipDepth--
@@ -168,16 +185,11 @@ func extractHTMLText(raw string) (title string, text string) {
 		if raw[i] == '<' && isTagStart(raw, i) {
 			// Comment <!-- ... --> (also tolerates HTML5 --!>)
 			if strings.HasPrefix(raw[i:], "<!--") {
-				closeIdx := strings.Index(raw[i+4:], "-->")
-				altClose := strings.Index(raw[i+4:], "--!>")
-				if altClose >= 0 && (closeIdx < 0 || altClose < closeIdx) {
-					i = i + 4 + altClose + 4
-					continue
-				}
-				if closeIdx < 0 {
+				end := commentEnd(raw[i+4:])
+				if end < 0 {
 					break // unclosed comment to EOF
 				}
-				i = i + 4 + closeIdx + 3
+				i = i + 4 + end
 				continue
 			}
 			// CDATA <![CDATA[ ... ]]>
@@ -195,6 +207,7 @@ func extractHTMLText(raw string) (title string, text string) {
 			if i+1 < n && (raw[i+1] == '!' || raw[i+1] == '?') {
 				closeIdx := strings.IndexByte(raw[i+1:], '>')
 				if closeIdx < 0 {
+					work += n - i
 					// Treat an unclosed '<' in plain text safely rather than swallowing EOF.
 					if inTitle {
 						titleBuf.WriteByte('<')
@@ -211,6 +224,7 @@ func extractHTMLText(raw string) (title string, text string) {
 			// Regular HTML open/close tag
 			endIdx, tagName, selfClosing, foundClose := scanTag(raw, i)
 			if !foundClose {
+				work += n - i
 				// Unclosed '<' without '>' to EOF (e.g. "if a<b"): keep literal '<' text.
 				if inTitle {
 					titleBuf.WriteByte('<')
@@ -264,6 +278,31 @@ func extractHTMLText(raw string) (title string, text string) {
 
 	decodedBody := sanitizeExtractedWebText(html.UnescapeString(bodyBuf.String()))
 	return decodedTitle, decodedBody
+}
+
+// Work budget for failed forward searches: factor*len(input)+floor bytes.
+const (
+	htmlWorkBudgetFactor = 64
+	htmlWorkBudgetFloor  = 1 << 20
+)
+
+// commentEnd returns the offset just past the first comment terminator ("-->"
+// or the HTML5 variant "--!>") in s, or -1 when there is none. It makes a
+// single pass; searching for each terminator separately rescans the rest of
+// the document for every comment.
+func commentEnd(s string) int {
+	for j := 0; j+2 < len(s); j++ {
+		if s[j] != '-' || s[j+1] != '-' {
+			continue
+		}
+		if s[j+2] == '>' {
+			return j + 3
+		}
+		if s[j+2] == '!' && j+3 < len(s) && s[j+3] == '>' {
+			return j + 4
+		}
+	}
+	return -1
 }
 
 func isASCIIAlpha(c byte) bool {
