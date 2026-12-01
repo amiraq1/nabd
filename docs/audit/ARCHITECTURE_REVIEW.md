@@ -53,3 +53,12 @@ cmd/mcp-server           NabdCoder's own MCP server (not traced)
 ## Not traced
 
 LLM request building and history compaction, Arabic rendering, memory ranking, project rules and skills trust labeling, `cmd/mcp-server` policy, `nabd-browse` internals.
+
+
+## Addendum (second pass)
+
+- Windows key and config files are validated on the opened handle with an allowlist ACL policy (F-01). `HardenPrivateFile` and `HardenPrivateDir` live in `internal/safefs/private_windows.go`.
+- The production go_verify profile (writable workspace, 64 processes, 2 GiB address space) is exercised on Linux by `internal/tools/go_verify_sandbox_limits_linux_test.go` (F-03). The in-sandbox status shows `NoNewPrivs: 1`, `Seccomp: 0`.
+- `nabd-browse` is pinned to v0.2.0-alpha, revision `c8ae87796abdb2906a7d9ee3f10bb9220b450dd8`. Its development egress bypass exists only behind `nbrowse_dev_bypass`, in the library and in Nabd. CI verifies the recorded build tags of release binaries.
+- HTML extraction has a work budget (F-04).
+- Termux validation: `scripts/termux-validate.sh`. No result exists yet.
