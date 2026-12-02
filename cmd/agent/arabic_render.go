@@ -963,6 +963,13 @@ func formatVisualClusters(clusters []styledCluster) string {
 //	Shape+Cluster -> Width-Measured Wrap (avail) -> Practical Line BiDi Reorder
 //
 // on a single logical paragraph (no embedded '\n') and returns visual lines <= avail.
+//
+// One case is deliberate: a grapheme cluster is indivisible. When a single
+// cluster is wider than avail (a two-column East Asian ideograph at avail == 1,
+// for example) it is emitted alone on its own line, and that line may exceed
+// avail. Splitting it would emit half a glyph and dropping it would lose text,
+// so the width target yields to cluster integrity in exactly this case. Every
+// other line stays <= avail.
 func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
 	var normalizedSpans []styledSpan
 	for i, sp := range spans {
@@ -1025,6 +1032,8 @@ func expandDisplayTabs(s string) string {
 
 // renderArabicStyledText transforms an already-sanitized multi-line string using a base
 // lipgloss.Style, wrapping to avail columns while preserving newlines and SGR styles.
+// Lines are <= avail except for the single indivisible wide cluster described on
+// renderArabicParagraphSpans.
 func renderArabicStyledText(sanitized string, style lipgloss.Style, hasStyle bool, avail int) []string {
 	sanitized = expandDisplayTabs(sanitized)
 	var sgr string
