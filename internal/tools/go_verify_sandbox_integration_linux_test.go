@@ -133,6 +133,17 @@ func sha256File(path string) (string, error) {
 // silently exercising the unsandboxed path.
 func sandboxGoVerifySetup(t *testing.T) (*Registry, string) {
 	t.Helper()
+	r, workspace := sandboxGoVerifyPrepare(t)
+	if err := r.EnableExecution(context.Background()); err != nil {
+		t.Fatalf("isolation gate did not open: %v", err)
+	}
+	return r, workspace
+}
+
+// sandboxGoVerifyPrepare builds the registry, helpers and MCP allowlist but
+// leaves the execution gate closed, so fail-closed behaviour can be tested.
+func sandboxGoVerifyPrepare(t *testing.T) (*Registry, string) {
+	t.Helper()
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		t.Skip("bubblewrap is not installed; go_verify sandbox integration cannot be proven")
 	}
@@ -180,9 +191,6 @@ func sandboxGoVerifySetup(t *testing.T) (*Registry, string) {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
-	if err := r.EnableExecution(context.Background()); err != nil {
-		t.Fatalf("isolation gate did not open: %v", err)
-	}
 	return r, workspace
 }
 

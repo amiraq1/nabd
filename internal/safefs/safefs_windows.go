@@ -191,6 +191,14 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 	if err != nil {
 		return nil, nil, err
 	}
+	// Windows has no POSIX mode bits, so the policy's private-file requirements
+	// map to NTFS ownership, hard-link count and DACL checks on the open handle.
+	if pol.RequireOwner || pol.StrictPrivateMode {
+		if err := CheckPrivateHandleWindows(windows.Handle(f.Fd()), path, pol.RequireOwner); err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+	}
 	if pol.MaxBytes > 0 && info.Size() > pol.MaxBytes {
 		_ = f.Close()
 		return nil, nil, fmt.Errorf("%w (size %d > %d bytes)", ErrTooLarge, info.Size(), pol.MaxBytes)
