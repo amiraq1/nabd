@@ -1890,9 +1890,16 @@ func (m *uiModel) formatTools() string {
 		}
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
-		approvalStr := tr(lang, msgToolsApprovalRequired)
-		if !m.registry.RequiresApproval(name) {
+		var approvalStr string
+		switch m.registry.ApprovalClass(name) {
+		case tools.ToolClassReadOnly:
 			approvalStr = tr(lang, msgToolsReadOnly)
+		case tools.ToolClassHostGated:
+			approvalStr = tr(lang, msgToolsHostGated)
+		case tools.ToolClassManualApproval:
+			approvalStr = tr(lang, msgToolsManualApproval)
+		default:
+			approvalStr = tr(lang, msgToolsApprovalRequired)
 		}
 		fmt.Fprintf(&b, "• %s [%s]\n  %s", name, approvalStr, desc)
 		if i < len(tList)-1 {

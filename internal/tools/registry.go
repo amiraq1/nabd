@@ -288,19 +288,50 @@ func (r *Registry) OpenAITools() []map[string]any {
 	return out
 }
 
-// RequiresApproval reports whether a tool must be approved before running.
-// Unknown tools and every tool that is not explicitly read-only require
-// approval.
-func (r *Registry) RequiresApproval(name string) bool {
+// ToolApprovalClass classifies a tool's runtime authorization policy.
+type ToolApprovalClass int
+
+const (
+	// ToolClassUnknown fails closed as requiring manual approval.
+	ToolClassUnknown ToolApprovalClass = iota
+	// ToolClassReadOnly executes without interactive approval.
+	ToolClassReadOnly
+	// ToolClassApprovalRequired requires interactive or auto-approved confirmation.
+	ToolClassApprovalRequired
+	// ToolClassManualApproval always requires explicit human approval.
+	ToolClassManualApproval
+	// ToolClassHostGated obtains out-of-band human approval at execution time.
+	ToolClassHostGated
+)
+
+// ApprovalClass returns the authoritative runtime authorization class for name.
+func (r *Registry) ApprovalClass(name string) ToolApprovalClass {
 	spec, ok := r.handlers[name]
 	if !ok {
-		return true
+		return ToolClassUnknown
 	}
 	if spec.HostGated {
-		// The tool performs its own approved-by-a-human check while running.
-		return false
+		return ToolClassHostGated
 	}
-	return !spec.ReadOnly
+	if spec.ReadOnly {
+		return ToolClassReadOnly
+	}
+	if _, manual := manuallyApprovedTools[name]; manual {
+		return ToolClassManualApproval
+	}
+	return ToolClassApprovalRequired
+}
+
+// RequiresApproval reports whether a tool must be pre-approved before running.
+// Unknown tools and non-read-only tools require pre-approval, except host-gated
+// tools which enforce out-of-band human approval during execution.
+func (r *Registry) RequiresApproval(name string) bool {
+	switch r.ApprovalClass(name) {
+	case ToolClassReadOnly, ToolClassHostGated:
+		return false
+	default:
+		return true
+	}
 }
 
 // manuallyApprovedTools must be approved by a human on every call, including
@@ -319,30 +350,26 @@ var manuallyApprovedTools = map[string]struct{}{
 // RequiresManualApproval reports whether auto-approval is refused for this
 // tool. Callers must fall back to an interactive decision instead of guessing.
 func (r *Registry) RequiresManualApproval(name string) bool {
-	if spec, ok := r.handlers[name]; ok && spec.HostGated {
+	switch r.ApprovalClass(name) {
+	case ToolClassUnknown, ToolClassManualApproval, ToolClassHostGated:
 		return true
+	default:
+		return false
 	}
-	_, ok := manuallyApprovedTools[name]
-	return ok
 }
 
 // IsHostGated reports whether a tool obtains its own out-of-band human
 // approval while it executes.
 func (r *Registry) IsHostGated(name string) bool {
-	spec, ok := r.handlers[name]
-	return ok && spec.HostGated
+	return r.ApprovalClass(name) == ToolClassHostGated
 }
 
 // IsReadOnly reports whether a registered tool is marked ReadOnly.
 func (r *Registry) IsReadOnly(name string) bool {
-	spec, ok := r.handlers[name]
-	if !ok {
-		return false
-	}
-	return spec.ReadOnly
+	return r.ApprovalClass(name) == ToolClassReadOnly
 }
 
-// Has reports whether a tool is registered.
+// NeedsApproval is an alias for RequiresApproval.
 func (r *Registry) NeedsApproval(name string) bool { return r.RequiresApproval(name) }
 
 func (r *Registry) Has(name string) bool {
@@ -1079,7 +1106,7 @@ func (r *Registry) verifyAndBindFileApproval(ctx context.Context, name string, r
 // RecordDenied records a user rejection without storing raw arguments.
 // A logging error never turns a rejection into an approval.
 func (r *Registry) RecordDenied(name string, rawArgs json.RawMessage) error {
-	if !r.Has(name) || !r.RequiresApproval(name) {
+	if !r.Has(name) || r.IsReadOnly(name) {
 		return fmt.Errorf("tool %q is not a registered approval tool", name)
 	}
 	hash := hashBytes(rawArgs)
@@ -1162,6 +1189,9 @@ func (r *Registry) approveWithState(name string, rawArgs json.RawMessage, state 
 	spec, ok := r.handlers[name]
 	if !ok {
 		return Approval{}, fmt.Errorf("unknown tool %q", name)
+	}
+	if spec.HostGated {
+		return Approval{}, fmt.Errorf("tool %q uses host approval gate and cannot be pre-approved", name)
 	}
 	if spec.ReadOnly {
 		return Approval{}, fmt.Errorf("tool %q does not require approval", name)
@@ -1250,6 +1280,10 @@ func (r *Registry) RunApproved(ctx context.Context, name string, rawArgs json.Ra
 	}
 	hash := hashBytes(rawArgs)
 
+	if spec.HostGated {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hash, Reason: "tool requires host approval gate"})
+		return fmt.Sprintf("Error: tool %q uses host approval gate; pre-issued tokens are not accepted", name)
+	}
 	if spec.ReadOnly {
 		_ = r.logEvent(audit.Event{Event: "requested", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs)})
 		return r.execute(ctx, spec, name, rawArgs, hash)
@@ -1307,7 +1341,11 @@ func (r *Registry) execute(ctx context.Context, spec ToolSpec, name string, rawA
 	out, err := spec.Execute(ctx, rawArgs)
 	if err != nil {
 		result := fmt.Sprintf("Error: %v\nOutput:\n%s", err, truncateOutputWithCap(out, outCap))
-		_ = r.logEvent(audit.Event{Event: "failed", Tool: name, ArgsSHA256: hash, ResultSHA256: hashBytes([]byte(result))})
+		if spec.HostGated && errors.Is(err, browser.ErrHumanRejected) {
+			_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs), Reason: "user rejected"})
+		} else {
+			_ = r.logEvent(audit.Event{Event: "failed", Tool: name, ArgsSHA256: hash, ResultSHA256: hashBytes([]byte(result))})
+		}
 		return result
 	}
 	result := truncateOutputWithCap(out, outCap)

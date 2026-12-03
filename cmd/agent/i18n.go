@@ -230,6 +230,8 @@ const (
 	msgToolsNone              uiMsgKey = "tools_cmd.none"
 	msgToolsTitle             uiMsgKey = "tools_cmd.title"
 	msgToolsApprovalRequired  uiMsgKey = "tools_cmd.approval_required"
+	msgToolsManualApproval    uiMsgKey = "tools_cmd.manual_approval"
+	msgToolsHostGated         uiMsgKey = "tools_cmd.host_gated"
 	msgToolsReadOnly          uiMsgKey = "tools_cmd.read_only"
 	msgToolsREAActive         uiMsgKey = "tools_cmd.rea_active"
 
@@ -480,6 +482,8 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgToolsNone:              "No tools registered.",
 		msgToolsTitle:             "=== Registered Tools ===",
 		msgToolsApprovalRequired:  "approval required",
+		msgToolsManualApproval:    "manual approval required (always prompted)",
+		msgToolsHostGated:         "host-gated approval (out-of-band confirmation)",
 		msgToolsReadOnly:          "read-only (no approval)",
 		msgToolsREAActive:         "• REA Reverse Engineering tools are active via mcp_call(command: \"rea\", tool: \"<name>\")",
 
@@ -724,6 +728,8 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgToolsNone:              "لا توجد أدوات مسجّلة.",
 		msgToolsTitle:             "=== الأدوات المسجّلة ===",
 		msgToolsApprovalRequired:  "يتطلب موافقة",
+		msgToolsManualApproval:    "يتطلب موافقة يدوية إلزامية (تُطلب كل مرة)",
+		msgToolsHostGated:         "موافقة بوابة المضيف (تأكيد خارجي إلزامي)",
 		msgToolsReadOnly:          "للقراءة فقط (دون موافقة)",
 		msgToolsREAActive:         "• أدوات الهندسة العكسية REA نشطة عبر mcp_call(command: \"rea\", tool: \"<name>\")",
 

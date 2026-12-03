@@ -285,3 +285,77 @@ func TestF002BrowserStartManualApprovalAndBinding(t *testing.T) {
 		t.Fatalf("opened UserDataDir = %+v, want %q", openedOpts, wantDir)
 	}
 }
+
+func TestF004AuthoritativeApprovalClassificationAndHostDeniedAudit(t *testing.T) {
+	t.Setenv("NABD_WEB_SEARCH", "firecrawl")
+	t.Setenv("NABD_FIRECRAWL_API_KEY", "test-key")
+	reg, dir := newBrowseRegistry(t)
+
+	hostGated := []string{
+		"browser_goto", "browser_click", "browser_fill", "browser_fill_form",
+		"browser_select", "browser_press", "browser_scroll",
+	}
+	for _, name := range hostGated {
+		if got := reg.ApprovalClass(name); got != ToolClassHostGated {
+			t.Fatalf("ApprovalClass(%q) = %v, want ToolClassHostGated", name, got)
+		}
+		if _, err := reg.Approve(name, json.RawMessage(`{"session_id":"s","snapshot_id":"snap_1","ref":1}`)); err == nil {
+			t.Fatalf("Approve(%q) unexpectedly succeeded for host-gated tool", name)
+		}
+		res := reg.RunApproved(context.Background(), name, json.RawMessage(`{"session_id":"s","snapshot_id":"snap_1","ref":1}`), Approval{Token: "forged"})
+		if !strings.Contains(res, "host approval gate") {
+			t.Fatalf("RunApproved(%q) = %q, want host approval gate refusal", name, res)
+		}
+	}
+
+	manualTools := []string{"browser_start", "go_verify", "mcp_call", "web_search", "web_fetch", "memory_save"}
+	for _, name := range manualTools {
+		if got := reg.ApprovalClass(name); got != ToolClassManualApproval {
+			t.Fatalf("ApprovalClass(%q) = %v, want ToolClassManualApproval", name, got)
+		}
+	}
+
+	if got := reg.ApprovalClass("edit_file"); got != ToolClassApprovalRequired {
+		t.Fatalf("ApprovalClass(edit_file) = %v, want ToolClassApprovalRequired", got)
+	}
+	if got := reg.ApprovalClass("read_file"); got != ToolClassReadOnly {
+		t.Fatalf("ApprovalClass(read_file) = %v, want ToolClassReadOnly", got)
+	}
+	if got := reg.ApprovalClass("nonexistent_tool"); got != ToolClassUnknown {
+		t.Fatalf("ApprovalClass(nonexistent_tool) = %v, want ToolClassUnknown", got)
+	}
+	if !reg.RequiresApproval("nonexistent_tool") || !reg.RequiresManualApproval("nonexistent_tool") {
+		t.Fatal("unknown tool must fail closed for both RequiresApproval and RequiresManualApproval")
+	}
+
+	// Read-only and unknown tools must fail RecordDenied; non-read-only (including HostGated) must succeed.
+	if err := reg.RecordDenied("read_file", json.RawMessage(`{"path":"a"}`)); err == nil {
+		t.Fatal("RecordDenied(read_file) unexpectedly succeeded")
+	}
+	if err := reg.RecordDenied("nonexistent_tool", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("RecordDenied(nonexistent_tool) unexpectedly succeeded")
+	}
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"browser_click", `{"session_id":"s","snapshot_id":"snap_1","ref":1}`},
+		{"browser_start", `{"mode":"interactive-approval"}`},
+		{"edit_file", `{"path":"a.txt","old_text":"x","new_text":"y"}`},
+	} {
+		if err := reg.RecordDenied(tc.name, json.RawMessage(tc.args)); err != nil {
+			t.Fatalf("RecordDenied(%q): %v", tc.name, err)
+		}
+	}
+
+	auditData, err := os.ReadFile(filepath.Join(dir, ".nabd", "audit.log"))
+	if err != nil {
+		t.Fatalf("read audit.log: %v", err)
+	}
+	auditText := string(auditData)
+	for _, name := range []string{"browser_click", "browser_start", "edit_file"} {
+		if !strings.Contains(auditText, `"tool":"`+name+`"`) {
+			t.Fatalf("missing %s denied audit entry:\n%s", name, auditText)
+		}
+	}
+}

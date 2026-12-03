@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -417,5 +419,134 @@ func TestBrowseApprovalCardIgnoresUnrelatedKeys(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("rejected tool did not finish")
+	}
+}
+
+func TestF004HostRejectionLoggedAsDenied(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := tools.NewRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	backend := &tuiFakeBackend{id: "sess_audit"}
+	if err := reg.EnableBrowse(browser.Config{
+		Workspace: dir,
+		Opener: func(context.Context, nabdbrowse.Options) (browser.Backend, browser.Approver, error) {
+			return backend, &tuiFakeControl{b: backend}, nil
+		},
+	}); err != nil {
+		t.Fatalf("EnableBrowse: %v", err)
+	}
+	m := initialModel(reg, &mockClient{})
+	sessionID, snapshotID := openBrowseSession(t, reg)
+
+	tc := clickToolCall(sessionID, snapshotID)
+	m.busy = true
+	m.pendingTools = []ToolCall{tc}
+	result := runToolAsync(context.Background(), reg, tc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := reg.BrowserManager().WaitApproval(ctx)
+	if err != nil {
+		t.Fatalf("WaitApproval: %v", err)
+	}
+	updated, _ := m.Update(browseApprovalMsg{req: req})
+	um := updated.(uiModel)
+	um.browseApproval.Decide(false)
+
+	select {
+	case msg := <-result:
+		if !strings.Contains(msg.(toolExecutedMsg).toolMsg.Content, "rejected") {
+			t.Fatalf("unexpected result after reject: %q", msg.(toolExecutedMsg).toolMsg.Content)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rejected tool did not finish")
+	}
+
+	auditData, err := os.ReadFile(filepath.Join(dir, ".nabd", "audit.log"))
+	if err != nil {
+		t.Fatalf("read audit.log: %v", err)
+	}
+	auditText := string(auditData)
+	if !strings.Contains(auditText, `"event":"denied"`) || !strings.Contains(auditText, `"tool":"browser_click"`) {
+		t.Fatalf("expected host-gated rejection to be recorded as denied event in audit.log, got:\n%s", auditText)
+	}
+}
+
+func TestF004FormatToolsDisclosureMatchesRuntimePolicy(t *testing.T) {
+	t.Setenv("NABD_WEB_SEARCH", "firecrawl")
+	t.Setenv("NABD_FIRECRAWL_API_KEY", "test-key")
+	backend := &tuiFakeBackend{id: "sess_tools"}
+	m, reg := newBrowseTUIModel(t, backend)
+
+	mutatingBrowser := map[string]bool{
+		"browser_goto": true, "browser_click": true, "browser_fill": true,
+		"browser_fill_form": true, "browser_select": true, "browser_press": true,
+		"browser_scroll": true,
+	}
+	manualTools := map[string]bool{
+		"browser_start": true, "go_verify": true, "mcp_call": true,
+		"web_search": true, "web_fetch": true, "memory_save": true,
+	}
+	readOnlyTools := map[string]bool{
+		"read_file": true, "browser_snapshot": true, "browser_extract": true,
+		"browser_close": true, "browser_screenshot": true,
+	}
+
+	for _, lang := range []uiLang{langEN, langAR} {
+		m.lang = lang
+		out := m.formatTools()
+		roLabel := tr(lang, msgToolsReadOnly)
+		hgLabel := tr(lang, msgToolsHostGated)
+		manLabel := tr(lang, msgToolsManualApproval)
+
+		lines := strings.Split(out, "\n")
+		byName := make(map[string]string)
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "• ") {
+				continue
+			}
+			rest := strings.TrimPrefix(line, "• ")
+			idx := strings.Index(rest, " [")
+			if idx > 0 {
+				byName[rest[:idx]] = line
+			}
+		}
+
+		for name := range mutatingBrowser {
+			line, ok := byName[name]
+			if !ok {
+				t.Fatalf("lang=%v missing %s from formatTools:\n%s", lang, name, out)
+			}
+			if strings.Contains(line, roLabel) {
+				t.Fatalf("lang=%v mutating tool %s falsely labeled read-only: %s", lang, name, line)
+			}
+			if !strings.Contains(line, hgLabel) {
+				t.Fatalf("lang=%v mutating tool %s missing host-gated label %q: %s", lang, name, hgLabel, line)
+			}
+		}
+		for name := range manualTools {
+			line, ok := byName[name]
+			if !ok {
+				t.Fatalf("lang=%v missing %s from formatTools", lang, name)
+			}
+			if strings.Contains(line, roLabel) {
+				t.Fatalf("lang=%v manual tool %s falsely labeled read-only: %s", lang, name, line)
+			}
+			if !strings.Contains(line, manLabel) {
+				t.Fatalf("lang=%v manual tool %s missing manual-approval label %q: %s", lang, name, manLabel, line)
+			}
+		}
+		for name := range readOnlyTools {
+			line, ok := byName[name]
+			if !ok {
+				t.Fatalf("lang=%v missing %s from formatTools", lang, name)
+			}
+			if !reg.IsReadOnly(name) || !strings.Contains(line, roLabel) {
+				t.Fatalf("lang=%v read-only tool %s mismatched disclosure: %s", lang, name, line)
+			}
+		}
 	}
 }
