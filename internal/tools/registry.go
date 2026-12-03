@@ -308,11 +308,12 @@ func (r *Registry) RequiresApproval(name string) bool {
 // scoped to exactly these tools: it says nothing about whether other tools
 // start subprocesses under their own policy.
 var manuallyApprovedTools = map[string]struct{}{
-	"go_verify":   {},
-	"mcp_call":    {},
-	"web_search":  {},
-	"web_fetch":   {},
-	"memory_save": {},
+	"browser_start": {},
+	"go_verify":     {},
+	"mcp_call":      {},
+	"web_search":    {},
+	"web_fetch":     {},
+	"memory_save":   {},
 }
 
 // RequiresManualApproval reports whether auto-approval is refused for this
@@ -1196,6 +1197,16 @@ func (r *Registry) approveWithState(name string, rawArgs json.RawMessage, state 
 		}
 		identity = canonicalID
 	}
+	if name == "browser_start" {
+		_, _, canonicalID, err := r.CanonicalBrowserStart(rawArgs)
+		if err != nil {
+			return Approval{}, err
+		}
+		if identity != "" && identity != canonicalID {
+			return Approval{}, fmt.Errorf("browser_start canonical request identity mismatch")
+		}
+		identity = canonicalID
+	}
 
 	hash := hashBytes(rawArgs)
 	if err := r.logEvent(audit.Event{Event: "requested", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs)}); err != nil {
@@ -1338,6 +1349,12 @@ func (r *Registry) expectedApprovalIdentity(name string, rawArgs json.RawMessage
 		return identity, nil
 	case "memory_save":
 		_, identity, err := r.CanonicalMemorySave(rawArgs)
+		if err != nil {
+			return "", err
+		}
+		return identity, nil
+	case "browser_start":
+		_, _, identity, err := r.CanonicalBrowserStart(rawArgs)
 		if err != nil {
 			return "", err
 		}

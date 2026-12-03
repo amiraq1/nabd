@@ -32,6 +32,7 @@ const (
 
 	maxSessions    = 4
 	auditDirName   = "browse-audit"
+	profileDirName = "browse-profiles"
 	shotDirName    = "browse-shots"
 	maxSummaryLine = 480
 )
@@ -315,6 +316,176 @@ func (m *Manager) Sessions() []SessionInfo {
 	return out
 }
 
+// ResolveStartRequest normalizes and validates a StartRequest against the
+// manager's profile containment policy without creating directories on disk.
+// When profile is "persistent" and req.UserDataDir is supplied by the model, it
+// must be a clean relative profile name confined inside <Workspace>/.nabd/browse-profiles.
+func (m *Manager) ResolveStartRequest(req StartRequest) (StartRequest, string, error) {
+	if m == nil {
+		return StartRequest{}, "", errors.New("browser: manager is nil")
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = m.cfg.Mode
+	}
+	if mode == "" {
+		mode = DefaultMode
+	}
+	if !validMode(mode) {
+		return StartRequest{}, "", fmt.Errorf("browser: invalid mode %q (use interactive-approval, read-only or custom)", req.Mode)
+	}
+	profile := strings.TrimSpace(req.Profile)
+	if profile == "" {
+		profile = m.cfg.Profile
+	}
+	if profile == "" {
+		profile = DefaultProfile
+	}
+	if !validProfile(profile) {
+		return StartRequest{}, "", fmt.Errorf("browser: invalid profile %q (use ephemeral or persistent)", req.Profile)
+	}
+
+	rawUserDir := strings.TrimSpace(req.UserDataDir)
+	hostDefaultDir := strings.TrimSpace(m.cfg.UserDataDir)
+	if profile != string(nabdbrowse.ProfilePersistent) {
+		if rawUserDir != "" || hostDefaultDir != "" {
+			return StartRequest{}, "", errors.New("browser: user_data_dir requires profile \"persistent\"")
+		}
+		return StartRequest{Mode: mode, Profile: profile}, "", nil
+	}
+
+	if rawUserDir != "" {
+		relProfile, hostPath, err := resolveConfinedProfileDir(m.cfg.Workspace, rawUserDir)
+		if err != nil {
+			return StartRequest{}, "", err
+		}
+		return StartRequest{Mode: mode, Profile: profile, UserDataDir: relProfile}, hostPath, nil
+	}
+
+	if hostDefaultDir != "" {
+		cleanHost, err := validateHostProfileDir(hostDefaultDir)
+		if err != nil {
+			return StartRequest{}, "", err
+		}
+		return StartRequest{Mode: mode, Profile: profile}, cleanHost, nil
+	}
+
+	return StartRequest{}, "", errors.New("browser: persistent profile requires a relative profile name in user_data_dir")
+}
+
+func resolveConfinedProfileDir(workspace, rawRel string) (string, string, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return "", "", errors.New("browser: persistent user_data_dir requires a configured workspace")
+	}
+	for _, r := range rawRel {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return "", "", errors.New("browser: user_data_dir contains invalid control characters")
+		}
+	}
+	if filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" ||
+		strings.HasPrefix(rawRel, "/") || strings.HasPrefix(rawRel, `\`) ||
+		strings.ContainsRune(rawRel, 0) {
+		return "", "", errors.New("browser: user_data_dir must be a relative profile name under .nabd/browse-profiles (absolute paths are not allowed)")
+	}
+	slash := filepath.ToSlash(rawRel)
+	parts := strings.Split(slash, "/")
+	cleanParts := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", errors.New("browser: user_data_dir contains invalid path segment")
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", "", errors.New("browser: user_data_dir segments must not end with '.' or space")
+		}
+		lower := strings.ToLower(seg)
+		switch lower {
+		case ".git", ".nabd", auditDirName, profileDirName, shotDirName:
+			return "", "", fmt.Errorf("browser: user_data_dir cannot contain reserved segment %q", seg)
+		}
+		cleanParts = append(cleanParts, seg)
+	}
+	if len(cleanParts) == 0 || len(cleanParts) > 4 {
+		return "", "", errors.New("browser: user_data_dir depth must be between 1 and 4 segments")
+	}
+	relJoined := strings.Join(cleanParts, "/")
+	relFromWS := filepath.Join(".nabd", profileDirName, filepath.FromSlash(relJoined))
+	if err := ensureNoSymlinksUnderBase(workspace, relFromWS); err != nil {
+		return "", "", err
+	}
+	hostPath := filepath.Join(filepath.Clean(workspace), relFromWS)
+	return relJoined, hostPath, nil
+}
+
+func validateHostProfileDir(dir string) (string, error) {
+	for _, r := range dir {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return "", errors.New("browser: configured UserDataDir contains invalid control characters")
+		}
+	}
+	abs, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return "", fmt.Errorf("browser: resolve configured UserDataDir: %w", err)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(abs), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return "", errors.New("browser: configured UserDataDir cannot reside inside .git")
+		}
+	}
+	if err := ensureNoSymlinksAbs(abs); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+func ensureNoSymlinksUnderBase(baseDir, rel string) error {
+	cleanBase := filepath.Clean(baseDir)
+	if info, err := os.Lstat(cleanBase); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("browser: workspace path cannot be a symlink")
+	}
+	cur := cleanBase
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return fmt.Errorf("browser: inspect profile path %s: %w", seg, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("browser: symlink not allowed in profile path (%s)", seg)
+		}
+	}
+	return nil
+}
+
+func ensureNoSymlinksAbs(absPath string) error {
+	vol := filepath.VolumeName(absPath)
+	rest := strings.TrimPrefix(absPath, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	cur := vol + string(filepath.Separator)
+	if vol == "" {
+		cur = string(filepath.Separator)
+	}
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return fmt.Errorf("browser: inspect configured UserDataDir: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("browser: symlink not allowed in configured UserDataDir (%s)", seg)
+		}
+	}
+	return nil
+}
+
 // Start opens a new guarded session.
 func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
@@ -331,26 +502,24 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	}
 	m.mu.Unlock()
 
-	mode := strings.TrimSpace(req.Mode)
-	if mode == "" {
-		mode = m.cfg.Mode
+	resolved, userDataDir, err := m.ResolveStartRequest(req)
+	if err != nil {
+		return SessionInfo{}, err
 	}
-	if !validMode(mode) {
-		return SessionInfo{}, fmt.Errorf("browser: invalid mode %q (use interactive-approval, read-only or custom)", req.Mode)
-	}
-	profile := strings.TrimSpace(req.Profile)
-	if profile == "" {
-		profile = m.cfg.Profile
-	}
-	if !validProfile(profile) {
-		return SessionInfo{}, fmt.Errorf("browser: invalid profile %q (use ephemeral or persistent)", req.Profile)
-	}
-	userDataDir := strings.TrimSpace(req.UserDataDir)
-	if userDataDir == "" {
-		userDataDir = m.cfg.UserDataDir
-	}
-	if userDataDir != "" && profile != string(nabdbrowse.ProfilePersistent) {
-		return SessionInfo{}, errors.New("browser: user_data_dir requires profile \"persistent\"")
+
+	if resolved.Profile == string(nabdbrowse.ProfilePersistent) && resolved.UserDataDir != "" {
+		wsRoot, rErr := os.OpenRoot(filepath.Clean(m.cfg.Workspace))
+		if rErr != nil {
+			return SessionInfo{}, fmt.Errorf("browser: open workspace root for persistent profile: %w", rErr)
+		}
+		_ = wsRoot.Mkdir(".nabd", 0o700)
+		relProfile := filepath.Join(".nabd", profileDirName, filepath.FromSlash(resolved.UserDataDir))
+		mkErr := wsRoot.MkdirAll(relProfile, 0o700)
+		_ = wsRoot.Close()
+		if mkErr != nil {
+			return SessionInfo{}, fmt.Errorf("browser: create persistent profile directory: %w", mkErr)
+		}
+		_ = os.Chmod(userDataDir, 0o700)
 	}
 
 	if err := m.prepareAudit(); err != nil {
@@ -358,8 +527,8 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	}
 	m.mu.Lock()
 	opts := nabdbrowse.Options{
-		Mode:                nabdbrowse.Mode(mode),
-		ProfileMode:         nabdbrowse.ProfileMode(profile),
+		Mode:                nabdbrowse.Mode(resolved.Mode),
+		ProfileMode:         nabdbrowse.ProfileMode(resolved.Profile),
 		UserDataDir:         userDataDir,
 		AuditDir:            m.auditDir,
 		AuditCheckpointPath: m.auditCkpt,

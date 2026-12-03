@@ -614,3 +614,75 @@ func TestEmbeddedSkillMarkdownMatchesRepoFile(t *testing.T) {
 		t.Fatalf(".agents/skills/nabd-browse/SKILL.md is not byte-identical to nabdbrowse.SkillMarkdown() (file %d bytes, library %d bytes)", len(want), len(got))
 	}
 }
+
+func TestF002StartRequestProfilePolicy(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	var capturedOpts []nabdbrowse.Options
+	mgr, err := NewManager(Config{
+		Workspace: ws,
+		Opener: func(_ context.Context, opts nabdbrowse.Options) (Backend, Approver, error) {
+			capturedOpts = append(capturedOpts, opts)
+			b := &fakeBackend{id: fmt.Sprintf("s%d", len(capturedOpts))}
+			return b, &fakeControl{backend: b}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	badReqs := []struct {
+		name string
+		req  StartRequest
+	}{
+		{"outside_abs_path", StartRequest{Profile: "persistent", UserDataDir: outside}},
+		{"traversal_dotdot", StartRequest{Profile: "persistent", UserDataDir: "../outside"}},
+		{"nested_traversal", StartRequest{Profile: "persistent", UserDataDir: "ok/../../outside"}},
+		{"reserved_git", StartRequest{Profile: "persistent", UserDataDir: ".git/hooks"}},
+		{"reserved_nabd", StartRequest{Profile: "persistent", UserDataDir: ".nabd/x"}},
+		{"persistent_missing_dir", StartRequest{Profile: "persistent", UserDataDir: ""}},
+		{"ephemeral_with_dir", StartRequest{Profile: "ephemeral", UserDataDir: "prof1"}},
+		{"trailing_dot", StartRequest{Profile: "persistent", UserDataDir: "prof."}},
+	}
+	for _, tc := range badReqs {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := mgr.Start(context.Background(), tc.req); err == nil {
+				t.Fatalf("expected Start(%+v) to reject invalid user_data_dir", tc.req)
+			}
+		})
+	}
+
+	// Symlink escape along .nabd/browse-profiles must be rejected.
+	if err := os.MkdirAll(filepath.Join(ws, ".nabd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profilesDir := filepath.Join(ws, ".nabd", "browse-profiles")
+	if err := os.Symlink(outside, profilesDir); err == nil {
+		if _, err := mgr.Start(context.Background(), StartRequest{Profile: "persistent", UserDataDir: "sym-escape"}); err == nil {
+			t.Fatal("expected symlinked browse-profiles directory to be rejected")
+		}
+		_ = os.Remove(profilesDir)
+	}
+
+	// Valid relative persistent profile succeeds and is confined under .nabd/browse-profiles/.
+	info, err := mgr.Start(context.Background(), StartRequest{
+		Mode:        "interactive-approval",
+		Profile:     "persistent",
+		UserDataDir: "shop-session",
+	})
+	if err != nil {
+		t.Fatalf("valid persistent profile failed: %v", err)
+	}
+	if info.SessionID == "" {
+		t.Fatal("expected non-empty session_id")
+	}
+	wantDir := filepath.Join(ws, ".nabd", "browse-profiles", "shop-session")
+	if len(capturedOpts) != 1 || capturedOpts[0].UserDataDir != wantDir {
+		t.Fatalf("captured UserDataDir = %+v, want %q", capturedOpts, wantDir)
+	}
+	if _, err := os.Stat(wantDir); err != nil {
+		t.Fatalf("expected confined profile directory %q to exist: %v", wantDir, err)
+	}
+}

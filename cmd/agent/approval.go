@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/amiraq1/nabd/internal/browser"
 	"github.com/amiraq1/nabd/internal/memory"
 	"github.com/amiraq1/nabd/internal/tools"
 )
@@ -159,6 +160,19 @@ func buildApprovalPreview(reg *tools.Registry, tc ToolCall) approvalPreview {
 			IdentitySHA256: id,
 		}
 
+	case "browser_start":
+		if reg == nil {
+			return approvalPreview{Summary: "browser_start: registry unavailable"}
+		}
+		canon, resolvedDir, id, err := reg.CanonicalBrowserStart(json.RawMessage(tc.Function.Arguments))
+		if err != nil {
+			return approvalPreview{Summary: "browser_start: " + sanitizeForDisplay(err.Error())}
+		}
+		return approvalPreview{
+			Summary:        formatBrowserStartApprovalSummary(canon, resolvedDir),
+			IdentitySHA256: id,
+		}
+
 	default:
 		return approvalPreview{Summary: clip(sanitizeForDisplay("arguments: "+tc.Function.Arguments), maxApprovalChars)}
 	}
@@ -271,6 +285,23 @@ func prepareApprovalPreview(reg *tools.Registry, tc ToolCall) (approvalPreview, 
 			}
 			p.Summary = fullSummary
 			p.IdentitySHA256 = id
+		} else if tc.Function.Name == "browser_start" {
+			if reg == nil {
+				return approvalPreview{}, fmt.Errorf("browser_start requires an initialized registry")
+			}
+			canon, resolvedDir, id, err := reg.CanonicalBrowserStart(json.RawMessage(raw))
+			if err != nil {
+				return approvalPreview{}, err
+			}
+			fullSummary := formatBrowserStartApprovalSummary(canon, resolvedDir)
+			if sanitizeForDisplay(fullSummary) != fullSummary {
+				return approvalPreview{}, fmt.Errorf("browser_start approval preview contains undisplayable control characters")
+			}
+			if len(fullSummary) > maxApprovalArgs {
+				return approvalPreview{}, fmt.Errorf("browser_start approval preview exceeds the %d-byte limit", maxApprovalArgs)
+			}
+			p.Summary = fullSummary
+			p.IdentitySHA256 = id
 		} else if tc.Function.Name != "web_search" {
 			p.Summary += "\narguments: " + raw
 		}
@@ -285,6 +316,25 @@ func prepareApprovalPreview(reg *tools.Registry, tc ToolCall) (approvalPreview, 
 		return approvalPreview{}, fmt.Errorf("approval preview exceeds the %d-byte limit; split the request", maxApprovalArgs)
 	}
 	return p, nil
+}
+
+func formatBrowserStartApprovalSummary(canon browser.StartRequest, resolvedDir string) string {
+	var b strings.Builder
+	b.WriteString("browser session launch (browser_start)\n")
+	fmt.Fprintf(&b, "mode: %s\n", canon.Mode)
+	fmt.Fprintf(&b, "profile: %s\n", canon.Profile)
+	if canon.Profile == "persistent" {
+		if canon.UserDataDir != "" {
+			fmt.Fprintf(&b, "profile_name: %s\n", canon.UserDataDir)
+		}
+		if resolvedDir != "" {
+			fmt.Fprintf(&b, "user_data_dir: %s\n", resolvedDir)
+		}
+	} else {
+		b.WriteString("user_data_dir: (ephemeral temp profile)\n")
+	}
+	b.WriteString("warning: launches a local browser session under workspace audit and egress policy")
+	return b.String()
 }
 
 func formatMemorySaveApprovalSummary(canon memory.SaveInput) string {
