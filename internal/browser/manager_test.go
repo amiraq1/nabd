@@ -964,4 +964,58 @@ func TestF005ScreenshotStorageBoundsAndSafety(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("quota_exhaustion_and_disk_full_cleanup", func(t *testing.T) {
+		ws := t.TempDir()
+		shotsPath := filepath.Join(ws, ".nabd", shotDirName)
+		if err := os.MkdirAll(shotsPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Non-PNG regular file occupies quota without being evictable as a screenshot.
+		if err := os.WriteFile(filepath.Join(shotsPath, "blocker.dat"), bytes.Repeat([]byte("X"), 120), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fb := &fakeBackend{id: "sess_disk", pngBytes: bytes.Repeat([]byte("P"), 40)}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.shotMaxTotal = 140 // 120 blocker + 40 new > 140
+
+		s, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "over quota"); err == nil || !strings.Contains(err.Error(), "storage quota") {
+			t.Fatalf("expected storage quota exhausted error, got %v", err)
+		}
+		if err := os.Remove(filepath.Join(shotsPath, "blocker.dat")); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate disk-full during write after passing quota checks; temp file must be removed.
+		mgr.writeShotHook = func(root *os.Root, tmpName string, _ []byte) error {
+			f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			_ = f.Close()
+			return errors.New("ENOSPC: no space left on device")
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "enospc"); err == nil || !strings.Contains(err.Error(), "ENOSPC") {
+			t.Fatalf("expected simulated ENOSPC failure, got %v", err)
+		}
+		leftovers, err := os.ReadDir(shotsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("expected zero leftover files after ENOSPC cleanup, got %d", len(leftovers))
+		}
+	})
 }

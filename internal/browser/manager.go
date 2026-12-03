@@ -890,7 +890,7 @@ func (m *Manager) Screenshot(ctx context.Context, sessionID, intent string) (*Sh
 	}
 	defer func() { _ = shotRoot.Close() }()
 
-	if err := m.pruneScreenshotsLocked(shotRoot, resolvedDir, h.session.ID(), int64(len(res.PNG)), maxPerSess, maxCount, maxTotal); err != nil {
+	if err := m.pruneScreenshotsLocked(shotRoot, h.session.ID(), int64(len(res.PNG)), maxPerSess, maxCount, maxTotal); err != nil {
 		return nil, err
 	}
 
@@ -1347,8 +1347,13 @@ type shotEntry struct {
 	modNano int64
 }
 
-func (m *Manager) pruneScreenshotsLocked(root *os.Root, resolvedDir, sessionID string, incomingBytes int64, maxPerSess, maxCount int, maxTotal int64) error {
-	entries, err := os.ReadDir(resolvedDir)
+func (m *Manager) pruneScreenshotsLocked(root *os.Root, sessionID string, incomingBytes int64, maxPerSess, maxCount int, maxTotal int64) error {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("browser: open screenshot directory handle: %w", err)
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
 	if err != nil {
 		return fmt.Errorf("browser: list screenshot directory: %w", err)
 	}
