@@ -308,7 +308,7 @@ func initialModelWithOptions(reg *tools.Registry, client llm.Client, lang uiLang
 	if mode == AutoApproveAll {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: trf(lang, msgWarnAutoAllStartup, AutoApproveEnv),
+			Content: trf(lang, msgWarnAutoAllStartup, AutoApproveEnv, protectedToolsSummary(reg, lang)),
 		})
 	}
 	if projectCtx.ConfigError != "" {
@@ -445,7 +445,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if key == "y" || key == "yes" {
 				m.autoApprove = pending
 				m.status = m.tf(msgStatusAutoApproval, string(pending))
-				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarningLang(pending, m.activeLang())})
+				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarningLang(m.registry, pending, m.activeLang())})
 			} else {
 				m.status = m.t(msgStatusAutoUnchanged)
 				m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgAutoCancelledNotice, string(m.autoApprove))})
@@ -1589,7 +1589,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	if arg == "" {
 		content := m.tf(msgAutoUsage, m.autoApprove)
 		content += "\n" + m.t(msgAutoReadOnlyNote)
-		content += "\n" + m.t(msgAutoManualAlwaysNote)
+		content += "\n" + m.tf(msgAutoManualAlwaysNote, protectedToolsSummary(m.registry, m.activeLang()))
 		content += "\n" + m.t(msgAutoBatchFrozenNote)
 		if m.autoApprove == AutoApproveAll {
 			content += "\n" + m.t(msgAutoAllActiveWarn)
@@ -1623,7 +1623,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 		m.status = m.t(msgStatusConfirmAutoAll)
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: m.t(msgAutoConfirmPrompt),
+			Content: m.tf(msgAutoConfirmPrompt, protectedToolsSummary(m.registry, m.activeLang())),
 		})
 		m.refresh()
 		return *m, nil
@@ -1635,10 +1635,46 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	return *m, nil
 }
 
+// protectedToolsSummary formats all manually-approved and host-gated tools from
+// the authoritative Registry.ApprovalClass source for startup and /auto warnings.
+func protectedToolsSummary(reg *tools.Registry, lang uiLang) string {
+	manual := reg.ToolNamesByClass(tools.ToolClassManualApproval)
+	hostGated := reg.ToolNamesByClass(tools.ToolClassHostGated)
+
+	var extras []string
+	for _, name := range manual {
+		if name == "go_verify" || name == "mcp_call" {
+			continue
+		}
+		extras = append(extras, name)
+	}
+
+	var out string
+	if lang == langAR {
+		out = "go_verify وmcp_call"
+		if len(extras) > 0 {
+			out += " (إلى جانب " + strings.Join(extras, "، ") + ")"
+		}
+		if len(hostGated) > 0 {
+			out += "؛ وتأكيد بوابة المضيف الخارجي لـ: " + strings.Join(hostGated, "، ")
+		}
+		return out
+	}
+
+	out = "go_verify and mcp_call"
+	if len(extras) > 0 {
+		out += " (plus " + strings.Join(extras, ", ") + ")"
+	}
+	if len(hostGated) > 0 {
+		out += "; host-gated out-of-band confirmation: " + strings.Join(hostGated, ", ")
+	}
+	return out
+}
+
 // autoApproveAllWarningLang is the single ALL-mode warning shared by the startup
 // path and the interactive confirmation, so the two cannot drift apart.
-func autoApproveAllWarningLang(mode AutoApproveMode, lang uiLang) string {
-	return trf(lang, msgAutoAllSetWarning, mode)
+func autoApproveAllWarningLang(reg *tools.Registry, mode AutoApproveMode, lang uiLang) string {
+	return trf(lang, msgAutoAllSetWarning, mode, protectedToolsSummary(reg, lang))
 }
 
 func (m *uiModel) finishCopy() {

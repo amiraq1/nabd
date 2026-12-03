@@ -550,3 +550,74 @@ func TestF004FormatToolsDisclosureMatchesRuntimePolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestF004StartupAndAutoAllWarningsReflectRegistryPolicy(t *testing.T) {
+	t.Setenv("NABD_WEB_SEARCH", "firecrawl")
+	t.Setenv("NABD_FIRECRAWL_API_KEY", "test-key")
+
+	expectedProtected := []string{
+		"go_verify", "mcp_call", "browser_start", "memory_save", "web_search", "web_fetch",
+		"browser_goto", "browser_click", "browser_fill", "browser_fill_form",
+		"browser_select", "browser_press", "browser_scroll",
+	}
+
+	for _, lang := range []uiLang{langEN, langAR} {
+		backend := &tuiFakeBackend{id: "sess_warn"}
+		dir := t.TempDir()
+		reg, err := tools.NewRegistry(dir)
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+		if err := reg.EnableBrowse(browser.Config{
+			Workspace: dir,
+			Opener: func(context.Context, nabdbrowse.Options) (browser.Backend, browser.Approver, error) {
+				return backend, &tuiFakeControl{b: backend}, nil
+			},
+		}); err != nil {
+			t.Fatalf("EnableBrowse: %v", err)
+		}
+
+		// 1. Startup warning in AutoApproveAll mode.
+		mStart := initialModelWithLang(reg, &mockClient{}, lang, AutoApproveAll)
+		var startupWarn string
+		for _, msg := range mStart.messages {
+			if msg.Role == "local" && strings.Contains(msg.Content, "ALL") {
+				startupWarn = msg.Content
+				break
+			}
+		}
+		for _, toolName := range expectedProtected {
+			if !strings.Contains(startupWarn, toolName) {
+				t.Fatalf("lang=%v startup AutoApproveAll warning missing %q:\n%s", lang, toolName, startupWarn)
+			}
+		}
+
+		// 2. /auto help, /auto all prompt, and /auto all activation warning.
+		m := initialModelWithLang(reg, &mockClient{}, lang)
+		next, _ := m.handleAutoCommand("")
+		helpMsg := next.(uiModel).messages[len(next.(uiModel).messages)-1].Content
+		for _, toolName := range expectedProtected {
+			if !strings.Contains(helpMsg, toolName) {
+				t.Fatalf("lang=%v /auto usage missing %q:\n%s", lang, toolName, helpMsg)
+			}
+		}
+
+		m2 := next.(uiModel)
+		next, _ = m2.handleAutoCommand("all")
+		promptMsg := next.(uiModel).messages[len(next.(uiModel).messages)-1].Content
+		for _, toolName := range expectedProtected {
+			if !strings.Contains(promptMsg, toolName) {
+				t.Fatalf("lang=%v /auto all confirm prompt missing %q:\n%s", lang, toolName, promptMsg)
+			}
+		}
+
+		next, _ = next.(uiModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		activeWarn := next.(uiModel).messages[len(next.(uiModel).messages)-1].Content
+		for _, toolName := range expectedProtected {
+			if !strings.Contains(activeWarn, toolName) {
+				t.Fatalf("lang=%v /auto all activation warning missing %q:\n%s", lang, toolName, activeWarn)
+			}
+		}
+	}
+}

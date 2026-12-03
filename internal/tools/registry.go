@@ -322,6 +322,21 @@ func (r *Registry) ApprovalClass(name string) ToolApprovalClass {
 	return ToolClassApprovalRequired
 }
 
+// ToolNamesByClass returns the sorted names of registered tools matching class.
+func (r *Registry) ToolNamesByClass(class ToolApprovalClass) []string {
+	if r == nil {
+		return nil
+	}
+	var names []string
+	for name := range r.handlers {
+		if r.ApprovalClass(name) == class {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
 // RequiresApproval reports whether a tool must be pre-approved before running.
 // Unknown tools and non-read-only tools require pre-approval, except host-gated
 // tools which enforce out-of-band human approval during execution.
