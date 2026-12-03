@@ -324,6 +324,7 @@ func verifyWindowsDACL(dacl *windows.ACL, hasDACL bool, path string, pol OpenPol
 	broadTypes := []windows.WELL_KNOWN_SID_TYPE{
 		windows.WinWorldSid,
 		windows.WinBuiltinUsersSid,
+		windows.WinBuiltinGuestsSid,
 		windows.WinAnonymousSid,
 		windows.WinAuthenticatedUserSid,
 	}
@@ -351,6 +352,7 @@ func verifyWindowsDACL(dacl *windows.ACL, hasDACL bool, path string, pol OpenPol
 		checkMask = writeMask
 	}
 
+	const accessAllowedObjectACEType = 5 // ACCESS_ALLOWED_OBJECT_ACE_TYPE
 	deniedBySID := make(map[string]uint32)
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
@@ -360,13 +362,15 @@ func verifyWindowsDACL(dacl *windows.ACL, hasDACL bool, path string, pol OpenPol
 		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		mask := uint32(ace.Mask)
 		switch ace.Header.AceType {
+		case accessAllowedObjectACEType:
+			return fmt.Errorf("%w: unsupported object allow ACE on %s", ErrPermission, path)
 		case windows.ACCESS_DENIED_ACE_TYPE:
-			deniedBySID[sid.String()] |= mask
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			deniedBySID[sid.String()] |= uint32(ace.Mask)
 		case windows.ACCESS_ALLOWED_ACE_TYPE:
-			effective := mask &^ deniedBySID[sid.String()]
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			effective := uint32(ace.Mask) &^ deniedBySID[sid.String()]
 			if effective&checkMask == 0 {
 				continue
 			}

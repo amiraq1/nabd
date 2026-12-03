@@ -28,8 +28,8 @@ var (
 type OpenPolicy struct {
 	MaxBytes          int64
 	RequireOwner      bool
-	RejectGroupWrite  bool // Unix: reject perm & 0o022 != 0; Windows: reject broad-principal write DACL
-	StrictPrivateMode bool // Unix: reject perm & 0o077 != 0; Windows: reject broad-principal read/write DACL and hard links
+	RejectGroupWrite  bool // Unix: reject perm & 0o022 != 0; Windows: reject broad-principal write DACL (and multiply-linked files)
+	StrictPrivateMode bool // Unix: reject perm & 0o077 != 0; Windows: reject broad-principal read/write DACL (and multiply-linked files)
 	RejectExecutable  bool // Unix: reject perm & 0o111 != 0 (no-op on Windows)
 	RequireExecutable bool // Unix: require perm & 0o111 != 0 (no-op on Windows)
 }

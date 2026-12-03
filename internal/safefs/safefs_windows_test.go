@@ -3,12 +3,14 @@
 package safefs
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -167,6 +169,56 @@ func TestWindowsPolicyEnforcement(t *testing.T) {
 		}
 		if _, _, err := ReadFileNoFollow(p1, OpenPolicy{MaxBytes: 4096, StrictPrivateMode: true}); !errors.Is(err, ErrPermission) || !strings.Contains(err.Error(), "multiply-linked") {
 			t.Fatalf("expected multiply-linked ErrPermission, got %v", err)
+		}
+	})
+
+	t.Run("guests_sid_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "guests.key")
+		if err := os.WriteFile(p, []byte("sk-guests"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// S-1-5-32-546 is BUILTIN\Guests.
+		if out, err := exec.Command("icacls", p, "/grant", "*S-1-5-32-546:(R)").CombinedOutput(); err != nil {
+			t.Skipf("icacls grant Guests failed: %v (%s)", err, out)
+		}
+		if _, _, err := ReadFileNoFollow(p, OpenPolicy{MaxBytes: 4096, StrictPrivateMode: true}); !errors.Is(err, ErrPermission) {
+			t.Fatalf("expected Guests:(R) to be rejected under StrictPrivateMode, got %v", err)
+		}
+	})
+
+	t.Run("object_allow_ace_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "obj-ace.key")
+		if err := os.WriteFile(p, []byte("sk-obj"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Build a minimal valid Win32 ACL (revision 2, 1 ACE) containing an
+		// ACCESS_ALLOWED_OBJECT_ACE_TYPE (5) entry to verify fail-closed rejection.
+		aclBuf := make([]byte, 32)
+		aclBuf[0] = 2 // ACL_REVISION
+		binary.LittleEndian.PutUint16(aclBuf[2:4], uint16(len(aclBuf)))
+		binary.LittleEndian.PutUint16(aclBuf[4:6], 1) // AceCount = 1
+		// ACE_HEADER at offset 8: Type=5 (ACCESS_ALLOWED_OBJECT_ACE_TYPE), Flags=0, Size=24
+		aclBuf[8] = 5
+		binary.LittleEndian.PutUint16(aclBuf[10:12], 24)
+		binary.LittleEndian.PutUint32(aclBuf[12:16], windows.FILE_READ_DATA)
+		fakeACL := (*windows.ACL)(unsafe.Pointer(&aclBuf[0]))
+
+		origHook := windowsSecurityHook
+		windowsSecurityHook = func(h windows.Handle, needOwner, needDACL bool) (*windows.SID, *windows.ACL, bool, error) {
+			owner, _, _, qErr := func() (*windows.SID, *windows.ACL, bool, error) {
+				windowsSecurityHook = nil
+				defer func() { windowsSecurityHook = origHook }()
+				return queryWindowsFileSecurity(h, needOwner, false)
+			}()
+			return owner, fakeACL, true, qErr
+		}
+		t.Cleanup(func() { windowsSecurityHook = origHook })
+
+		if _, _, err := ReadFileNoFollow(p, OpenPolicy{MaxBytes: 4096, StrictPrivateMode: true}); !errors.Is(err, ErrPermission) {
+			t.Fatalf("expected object allow ACE to fail closed with ErrPermission, got %v", err)
 		}
 	})
 }
