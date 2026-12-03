@@ -328,17 +328,54 @@ func TestArabicGoldenInvariantsAndPreservation(t *testing.T) {
 	}
 }
 
+func countNonZeroClustersForTest(s string) (total int, nonZero int) {
+	runes := []rune(s)
+	for i := 0; i < len(runes); {
+		var cb strings.Builder
+		cb.WriteRune(runes[i])
+		j := i + 1
+		for j < len(runes) && isClusterAttachRune(runes[j]) {
+			cb.WriteRune(runes[j])
+			j++
+		}
+		total++
+		if lipgloss.Width(cb.String()) > 0 {
+			nonZero++
+		}
+		i = j
+	}
+	return total, nonZero
+}
+
+func assertWrappedLineWidthInvariant(t *testing.T, line string, width int, contextLabel string) {
+	t.Helper()
+	w := lipgloss.Width(line)
+	if w <= width {
+		return
+	}
+	plain := stripTestANSI(line)
+	_, nonZero := countNonZeroClustersForTest(plain)
+	if nonZero != 1 {
+		t.Fatalf("%s: line exceeded width %d (got %d) with %d non-zero clusters: %q", contextLabel, width, w, nonZero, plain)
+	}
+}
+
 func FuzzArabicRenderInvariants(f *testing.F) {
 	seeds := []string{
+		"",
+		"뱓",
+		"뱓a",
 		"مرحبا بالعالم",
 		"شغّل foo(123) الآن",
 		"چاي ڤيديو پروژه کوردی گپچژ",
 		"اللّه مَرْحَبًا لا لأ لإ لآ",
 		"مرحبا\tعالم\x1b[3",
 		"\x1b[31mنص\x1b[0m\u202Eabc\u009b",
+		"🎉 مرحبا 漢字",
 	}
 	for _, s := range seeds {
 		f.Add(s, 24)
+		f.Add(s, 1)
 	}
 	f.Fuzz(func(t *testing.T, raw string, width int) {
 		if width < 1 {
@@ -356,9 +393,7 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 			if !utf8.ValidString(l) {
 				t.Fatalf("line %d invalid UTF-8", i)
 			}
-			if w := lipgloss.Width(l); w > width {
-				t.Fatalf("line %d exceeded width %d (got %d)", i, width, w)
-			}
+			assertWrappedLineWidthInvariant(t, l, width, fmt.Sprintf("line %d", i))
 			plain := stripTestANSI(l)
 			for _, r := range plain {
 				if (r >= 0 && r < 0x20) || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
@@ -367,4 +402,58 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestF006UnicodeWrappingBoundaryAndWideClusterInvariants(t *testing.T) {
+	t.Setenv(arabicReshapeEnv, "1")
+
+	cases := []struct {
+		name  string
+		in    string
+		width int
+	}{
+		{name: "empty_width_1", in: "", width: 1},
+		{name: "empty_width_0", in: "", width: 0},
+		{name: "single_wide_hangul_width_1", in: "뱓", width: 1},
+		{name: "wide_hangul_and_ascii_width_1", in: "뱓a", width: 1},
+		{name: "wide_cjk_sequence_width_1", in: "漢字テスト", width: 1},
+		{name: "wide_cjk_sequence_width_2", in: "漢字テスト", width: 2},
+		{name: "wide_cjk_sequence_width_3", in: "漢字テスト", width: 3},
+		{name: "emoji_clusters_width_1", in: "🎉🚀✅", width: 1},
+		{name: "emoji_clusters_width_2", in: "🎉🚀✅", width: 2},
+		{name: "mixed_arabic_latin_wide_width_1", in: "مرحبا abc 漢字 🎉", width: 1},
+		{name: "mixed_arabic_latin_wide_width_4", in: "مرحبا abc 漢字 🎉", width: 4},
+		{name: "combining_marks_and_tashkeel_width_1", in: "ب\u064E\u0651ت\u0650\u0301 뱓\u0301", width: 1},
+		{name: "combining_marks_only_width_1", in: "\u0301\u064E", width: 1},
+		{name: "non_positive_avail_arabic", in: "مرحبا", width: -5},
+		{name: "non_positive_avail_plain", in: "hello", width: 0},
+		{name: "truncated_utf8_bytes_sanitized", in: string([]byte{'a', 0xff, 0xfe, 'b'}) + " مرحبا", width: 3},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			effectiveWidth := tc.width
+			if effectiveWidth < 1 {
+				effectiveWidth = 1
+			}
+			clean := sanitizeForDisplay(tc.in)
+			lines := renderArabicStyledText(clean, userTextStyle, true, tc.width)
+			if len(lines) == 0 {
+				t.Fatalf("expected at least one line for %q", tc.in)
+			}
+			for i, l := range lines {
+				if !utf8.ValidString(l) {
+					t.Fatalf("line %d invalid UTF-8: %q", i, l)
+				}
+				assertWrappedLineWidthInvariant(t, l, effectiveWidth, fmt.Sprintf("%s line %d", tc.name, i))
+			}
+			// Verify no content loss on non-positive widths (e.g. Arabic paragraph not wiped out).
+			if strings.TrimSpace(clean) != "" {
+				joined := stripTestANSI(strings.Join(lines, ""))
+				if strings.TrimSpace(joined) == "" {
+					t.Fatalf("all visible content dropped for %q at width=%d", tc.in, tc.width)
+				}
+			}
+		})
+	}
 }

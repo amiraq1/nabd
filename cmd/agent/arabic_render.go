@@ -604,7 +604,7 @@ func wrapClustersByWidth(clusters []styledCluster, maxWidth int) [][]styledClust
 
 	appendWordHardWrapped := func(word []styledCluster) {
 		for _, c := range word {
-			if curW > 0 && curW+c.width > maxWidth {
+			if c.width > 0 && curW > 0 && curW+c.width > maxWidth {
 				flushLine()
 			}
 			cur = append(cur, c)
@@ -964,6 +964,9 @@ func formatVisualClusters(clusters []styledCluster) string {
 //
 // on a single logical paragraph (no embedded '\n') and returns visual lines <= avail.
 func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
+	if avail <= 0 {
+		avail = 1
+	}
 	var normalizedSpans []styledSpan
 	for i, sp := range spans {
 		if strings.ContainsRune(sp.text, '\t') {
@@ -1026,6 +1029,9 @@ func expandDisplayTabs(s string) string {
 // renderArabicStyledText transforms an already-sanitized multi-line string using a base
 // lipgloss.Style, wrapping to avail columns while preserving newlines and SGR styles.
 func renderArabicStyledText(sanitized string, style lipgloss.Style, hasStyle bool, avail int) []string {
+	if avail <= 0 {
+		avail = 1
+	}
 	sanitized = expandDisplayTabs(sanitized)
 	var sgr string
 	if hasStyle {
