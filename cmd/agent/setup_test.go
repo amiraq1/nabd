@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -367,6 +368,35 @@ func TestSetupConfigSecurityFailsClosed(t *testing.T) {
 		}
 		if _, _, err := LoadEffectiveConfig(linkDir); err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
 			t.Fatalf("expected symlinked configDir rejection, got %v", err)
+		}
+	})
+
+	t.Run("reject_loose_key_and_config_acl_on_windows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("windows only")
+		}
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"provider":"openai","model":"m"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("icacls", cfgPath, "/grant", "*S-1-1-0:(R)").CombinedOutput(); err != nil {
+			t.Skipf("icacls failed: %v (%s)", err, out)
+		}
+		if _, _, err := LoadEffectiveConfig(cfgDir); err == nil || !strings.Contains(err.Error(), "permissions must be 0600 or stricter") {
+			t.Fatalf("expected LoadEffectiveConfig to fail closed on Everyone:(R) config.json, got %v", err)
+		}
+
+		keyDir := t.TempDir()
+		keyPath := filepath.Join(keyDir, "api_key")
+		if err := os.WriteFile(keyPath, []byte("sk-windows-acl-regression"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("icacls", keyPath, "/grant", "*S-1-5-32-545:(R)").CombinedOutput(); err != nil {
+			t.Skipf("icacls failed: %v (%s)", err, out)
+		}
+		if _, err := readSavedKey(keyPath); err == nil || !strings.Contains(err.Error(), "permissions must be 0600 or stricter") {
+			t.Fatalf("expected readSavedKey to fail closed on BUILTIN\\Users:(R), got %v", err)
 		}
 	})
 }
