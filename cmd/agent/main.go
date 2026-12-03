@@ -2028,7 +2028,12 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "setup":
-			os.Exit(RunSetup(os.Stdin, os.Stdout, os.Stderr, defaultConfigDir(), os.Args[2:]))
+			cfgDir, err := defaultConfigDir()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+				os.Exit(2)
+			}
+			os.Exit(RunSetup(os.Stdin, os.Stdout, os.Stderr, cfgDir, os.Args[2:]))
 		case "--version", "-version", "version":
 			os.Exit(printVersion(os.Stdout))
 		}
@@ -2076,7 +2081,12 @@ func main() {
 	if err := reg.EnableExecution(context.Background()); err != nil {
 		disableUnsandboxedTools(reg)
 	}
-	cfg, keySource, err := LoadEffectiveConfig(defaultConfigDir())
+	cfgDir, err := defaultConfigDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+		os.Exit(2)
+	}
+	cfg, keySource, err := LoadEffectiveConfig(cfgDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
 		os.Exit(2)
