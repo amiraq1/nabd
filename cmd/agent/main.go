@@ -211,6 +211,10 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 }
 
 func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, autoMode ...AutoApproveMode) uiModel {
+	return initialModelWithOptions(reg, client, lang, projectScanTimeout, autoMode...)
+}
+
+func initialModelWithOptions(reg *tools.Registry, client llm.Client, lang uiLang, scanTimeout time.Duration, autoMode ...AutoApproveMode) uiModel {
 	if _, ok := uiCatalog[lang]; !ok {
 		lang = langEN
 	}
@@ -263,7 +267,7 @@ func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, a
 	} else if cwd, err := os.Getwd(); err == nil && cwd != "" {
 		workspace = cwd
 	}
-	projectCtx := loadProjectContext(context.Background(), projectWorkspace)
+	projectCtx := loadProjectContextWithTimeout(context.Background(), projectWorkspace, scanTimeout)
 	pal := slashPalette{lang: lang}
 	pal.setProjectCommands(projectCtx.CommandDefs())
 
