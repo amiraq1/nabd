@@ -377,6 +377,9 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 		f.Add(s, 24)
 		f.Add(s, 1)
 	}
+	// Minimized case from CI: a two-column ideograph at the smallest width.
+	f.Add("乹", 1)
+	f.Add("乹乹", 1)
 	f.Fuzz(func(t *testing.T, raw string, width int) {
 		if width < 1 {
 			width = 1
@@ -393,8 +396,21 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 			if !utf8.ValidString(l) {
 				t.Fatalf("line %d invalid UTF-8", i)
 			}
+ audit/remediate-20261203
 			assertWrappedLineWidthInvariant(t, l, width, fmt.Sprintf("line %d", i))
 			plain := stripTestANSI(l)
+
+			plain := stripTestANSI(l)
+			if w := lipgloss.Width(l); w > width {
+				// A grapheme cluster cannot be split: a two-column rune never fits
+				// in one terminal column. The renderer emits such a cluster alone
+				// on its own line, and that line alone may exceed width. Any other
+				// overflow is a wrapping bug.
+				if widths := displayClusterWidths(plain); len(widths) != 1 || widths[0] != w {
+					t.Fatalf("line %d exceeded width %d (got %d across %d clusters: %v)", i, width, w, len(widths), widths)
+				}
+			}
+ main
 			for _, r := range plain {
 				if (r >= 0 && r < 0x20) || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 					t.Fatalf("line %d leaked control rune %U", i, r)
