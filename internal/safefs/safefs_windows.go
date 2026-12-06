@@ -3,6 +3,7 @@
 package safefs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -275,6 +276,175 @@ func queryWindowsFileSecurity(h windows.Handle, needOwner, needDACL bool) (owner
 	return owner, dacl, hasDACL, nil
 }
 
+// broadPrincipalSIDs returns the well-known principals that must never satisfy
+// an ownership or DACL check: any local account can create a file owned by them
+// or grant them access, so accepting one is equivalent to disabling the check.
+func broadPrincipalSIDs() ([]*windows.SID, error) {
+	types := []windows.WELL_KNOWN_SID_TYPE{
+		windows.WinWorldSid,
+		windows.WinBuiltinUsersSid,
+		windows.WinBuiltinGuestsSid,
+		windows.WinAnonymousSid,
+		windows.WinAuthenticatedUserSid,
+	}
+	sids := make([]*windows.SID, 0, len(types))
+	for _, t := range types {
+		sid, err := windows.CreateWellKnownSid(t)
+		if err != nil {
+			return nil, err
+		}
+		sids = append(sids, sid)
+	}
+	return sids, nil
+}
+
+// administrativeOwnerSIDs returns the well-known administrative principals
+// that Windows may legitimately record as the owner of an object created by a
+// privileged process (an elevated runner's Administrators group, or SYSTEM).
+// These are accepted only in addition to the token's own user SID, and only
+// when the token actually holds them with SE_GROUP_OWNER.
+func administrativeOwnerSIDs() ([]*windows.SID, error) {
+	types := []windows.WELL_KNOWN_SID_TYPE{
+		windows.WinBuiltinAdministratorsSid,
+		windows.WinLocalSystemSid,
+	}
+	sids := make([]*windows.SID, 0, len(types))
+	for _, t := range types {
+		sid, err := windows.CreateWellKnownSid(t)
+		if err != nil {
+			return nil, err
+		}
+		sids = append(sids, sid)
+	}
+	return sids, nil
+}
+
+// ownerCandidate is one SID this process may legitimately stamp on a file it
+// creates, together with the token field it came from (diagnostics only).
+type ownerCandidate struct {
+	source string
+	sid    *windows.SID
+}
+
+// processOwnerCandidates returns every SID that Windows may choose as the owner
+// of a file created by this process, in acceptance order, plus a printable
+// description of what was considered.
+//
+// Windows assigns an object's owner from the creating token, but it does not
+// simply use TokenUser: when the token lists a group with SE_GROUP_OWNER (the
+// elevated Administrators group on a typical CI runner), that group is the
+// default owner and the resulting file is owned by BUILTIN\Administrators while
+// TokenUser and TokenOwner still name the interactive user. Accepting only the
+// latter two therefore rejects every file the process creates while elevated.
+//
+// The extra candidates are constrained: a SID becomes one only when the current
+// token actually holds it with SE_GROUP_OWNER, it is not deny-only, and it is an
+// administrative principal (Administrators or SYSTEM). Broad principals
+// (Everyone, Users, Guests, Anonymous, Authenticated Users) and arbitrary
+// application groups are never accepted, because any account can create a file
+// owned by them.
+func processOwnerCandidates(tok windows.Token) ([]ownerCandidate, string, error) {
+	var candidates []ownerCandidate
+	var diag []string
+
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: query process user: %v", ErrOwner, err)
+	}
+	if tu.User.Sid == nil {
+		return nil, "", fmt.Errorf("%w: process token has no user SID", ErrOwner)
+	}
+	userSID, err := tu.User.Sid.Copy()
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: copy process user SID: %v", ErrOwner, err)
+	}
+	candidates = append(candidates, ownerCandidate{source: "TokenUser", sid: userSID})
+	diag = append(diag, "TokenUser="+userSID.String())
+
+	if ownerSID, ownerErr := currentTokenOwner(tok); ownerErr != nil {
+		diag = append(diag, "TokenOwner=<error: "+ownerErr.Error()+">")
+	} else if ownerSID != nil {
+		candidates = append(candidates, ownerCandidate{source: "TokenOwner", sid: ownerSID})
+		diag = append(diag, "TokenOwner="+ownerSID.String())
+	}
+
+	ownerGroups, groupErr := ownerGroupsFromToken(tok)
+	if groupErr != nil {
+		// Missing group data only removes candidates; it never widens the
+		// accepted set, so the check still fails closed.
+		diag = append(diag, "TokenGroups=<error: "+groupErr.Error()+">")
+	}
+	var groupNames []string
+	for _, g := range ownerGroups {
+		candidates = append(candidates, ownerCandidate{source: "TokenGroups(SE_GROUP_OWNER)", sid: g})
+		groupNames = append(groupNames, g.String())
+	}
+	diag = append(diag, "ownerGroups=["+strings.Join(groupNames, " ")+"]")
+
+	return candidates, strings.Join(diag, " "), nil
+}
+
+// ownerGroupsFromToken returns SIDs held by tok that Windows would use as the
+// default owner of a new object. Only administrative principals are considered:
+// a group becomes a candidate only when the token holds it with SE_GROUP_OWNER,
+// the group is not deny-only (a filtered UAC token marks Administrators
+// deny-only), and the group is one of administrativeOwnerSIDs. Broad principals
+// and arbitrary application groups are never accepted as owners.
+func ownerGroupsFromToken(tok windows.Token) ([]*windows.SID, error) {
+	groups, err := tok.GetTokenGroups()
+	if err != nil {
+		return nil, err
+	}
+	administrative, err := administrativeOwnerSIDs()
+	if err != nil {
+		return nil, err
+	}
+	var out []*windows.SID
+	for _, g := range groups.AllGroups() {
+		if g.Sid == nil {
+			continue
+		}
+		if g.Attributes&windows.SE_GROUP_OWNER == 0 {
+			continue
+		}
+		if g.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY != 0 {
+			continue
+		}
+		isAdministrative := false
+		for _, a := range administrative {
+			if g.Sid.Equals(a) {
+				isAdministrative = true
+				break
+			}
+		}
+		if !isAdministrative {
+			continue
+		}
+		copied, err := g.Sid.Copy()
+		if err != nil {
+			continue
+		}
+		out = append(out, copied)
+	}
+	return out, nil
+}
+
+// ownerMatchesToken reports whether fileOwner is one of the SIDs this process
+// may legitimately use as an owner. It is separated from token access so the
+// acceptance rules can be tested with synthetic SIDs on any Windows host,
+// including unelevated ones where the Administrators group is deny-only.
+func ownerMatchesToken(fileOwner *windows.SID, candidates []ownerCandidate) bool {
+	if fileOwner == nil {
+		return false
+	}
+	for _, c := range candidates {
+		if c.sid != nil && fileOwner.Equals(c.sid) {
+			return true
+		}
+	}
+	return false
+}
+
 func verifyWindowsOwner(fileOwner *windows.SID, path string) error {
 	if fileOwner == nil {
 		return fmt.Errorf("%w: missing owner SID on %s", ErrOwner, path)
@@ -285,24 +455,24 @@ func verifyWindowsOwner(fileOwner *windows.SID, path string) error {
 	}
 	defer tok.Close()
 
-	tu, err := tok.GetTokenUser()
+	candidates, diag, err := processOwnerCandidates(tok)
 	if err != nil {
-		return fmt.Errorf("%w: query process user for %s: %v", ErrOwner, path, err)
+		return err
 	}
-	if fileOwner.Equals(tu.User.Sid) {
+	if ownerMatchesToken(fileOwner, candidates) {
 		return nil
 	}
-	// When running elevated, files created by the current process default to
-	// TokenOwner (typically BUILTIN\Administrators) rather than TokenUser.
-	if ownerSID, err := currentTokenOwner(tok); err == nil && ownerSID != nil && fileOwner.Equals(ownerSID) {
-		return nil
-	}
-	return fmt.Errorf("%w: %s is owned by %s rather than current user", ErrOwner, path, fileOwner.String())
+	// The diagnostic names the exact SIDs that were compared, so a failure on a
+	// platform whose ownership rules differ is actionable instead of opaque.
+	return fmt.Errorf("%w: %s is owned by %s, which is not an owner SID of this process (%s)", ErrOwner, path, fileOwner.String(), diag)
 }
 
 func currentTokenOwner(tok windows.Token) (*windows.SID, error) {
 	var needed uint32
-	_ = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed); err != nil &&
+		!errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, err
+	}
 	if needed == 0 {
 		return nil, fmt.Errorf("empty token owner info")
 	}
@@ -313,7 +483,18 @@ func currentTokenOwner(tok windows.Token) (*windows.SID, error) {
 	type tokenOwner struct {
 		Owner *windows.SID
 	}
-	return (*tokenOwner)(unsafe.Pointer(&buf[0])).Owner, nil
+	owner := (*tokenOwner)(unsafe.Pointer(&buf[0])).Owner
+	if owner == nil {
+		return nil, fmt.Errorf("token owner info has no SID")
+	}
+	// The SID lives inside buf and is reached through an unsafe interior
+	// pointer, which the garbage collector cannot trace. Copy it so the returned
+	// SID owns its storage instead of aliasing a buffer that may be reclaimed.
+	copied, err := owner.Copy()
+	if err != nil {
+		return nil, fmt.Errorf("copy token owner SID: %w", err)
+	}
+	return copied, nil
 }
 
 func verifyWindowsDACL(dacl *windows.ACL, hasDACL bool, path string, pol OpenPolicy) error {
@@ -321,20 +502,9 @@ func verifyWindowsDACL(dacl *windows.ACL, hasDACL bool, path string, pol OpenPol
 		return fmt.Errorf("%w: null DACL on %s grants unrestricted access", ErrPermission, path)
 	}
 
-	broadTypes := []windows.WELL_KNOWN_SID_TYPE{
-		windows.WinWorldSid,
-		windows.WinBuiltinUsersSid,
-		windows.WinBuiltinGuestsSid,
-		windows.WinAnonymousSid,
-		windows.WinAuthenticatedUserSid,
-	}
-	broadSIDs := make([]*windows.SID, 0, len(broadTypes))
-	for _, st := range broadTypes {
-		sid, err := windows.CreateWellKnownSid(st)
-		if err != nil {
-			return err
-		}
-		broadSIDs = append(broadSIDs, sid)
+	broadSIDs, err := broadPrincipalSIDs()
+	if err != nil {
+		return err
 	}
 
 	// Check only primitive file/generic rights; composite FILE_GENERIC_READ/WRITE

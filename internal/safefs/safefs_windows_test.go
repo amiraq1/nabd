@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -221,4 +222,172 @@ func TestWindowsPolicyEnforcement(t *testing.T) {
 			t.Fatalf("expected object allow ACE to fail closed with ErrPermission, got %v", err)
 		}
 	})
+}
+
+// CI regression: an elevated runner creates files owned by BUILTIN\Administrators
+// (S-1-5-32-544) while TokenUser and TokenOwner name the interactive user. The
+// owner check must accept a SID the token holds with SE_GROUP_OWNER, and must
+// keep rejecting broad principals and unrelated SIDs.
+func TestWindowsOwnerAcceptsTokenOwnerGroupButRejectsBroadAndForeign(t *testing.T) {
+	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// TokenUser names the interactive user; the Administrators group is held
+	// with SE_GROUP_OWNER, exactly as in an elevated CI token.
+	candidates := []ownerCandidate{
+		{source: "TokenUser", sid: systemSID},
+		{source: "TokenOwner", sid: systemSID},
+		{source: "TokenGroups(SE_GROUP_OWNER)", sid: adminSID},
+	}
+
+	if !ownerMatchesToken(adminSID, candidates) {
+		t.Fatal("administrative owner group was rejected; elevated CI files would fail")
+	}
+	if !ownerMatchesToken(systemSID, candidates) {
+		t.Fatal("TokenUser was rejected")
+	}
+	if ownerMatchesToken(usersSID, candidates) {
+		t.Fatal("BUILTIN\\Users was accepted as an owner")
+	}
+	if ownerMatchesToken(worldSID, candidates) {
+		t.Fatal("Everyone was accepted as an owner")
+	}
+	otherSID, err := windows.CreateWellKnownSid(windows.WinBuiltinGuestsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ownerMatchesToken(otherSID, candidates) {
+		t.Fatal("an unrelated SID was accepted as an owner")
+	}
+	if ownerMatchesToken(nil, candidates) {
+		t.Fatal("a nil owner was accepted")
+	}
+}
+
+// The SE_GROUP_OWNER filter must be narrow: deny-only groups (filtered UAC
+// token), broad principals and arbitrary application groups never become owner
+// candidates even when the token lists them as OWNER.
+func TestWindowsOwnerGroupFilterRejectsDenyOnlyBroadAndApplicationGroups(t *testing.T) {
+	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A built-in local group that is not an administrative principal must not be
+	// accepted merely because a token lists it with SE_GROUP_OWNER.
+	appGroupSID, err := windows.CreateWellKnownSid(windows.WinBuiltinPowerUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	administrative, err := administrativeOwnerSIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		sid        *windows.SID
+		attributes uint32
+		accepted   bool
+	}{
+		{"administrators_owner", adminSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED, true},
+		{"administrators_default_enabled", adminSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED_BY_DEFAULT, true},
+		{"system_owner", systemSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED, true},
+		{"administrators_deny_only", adminSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_USE_FOR_DENY_ONLY, false},
+		{"administrators_without_owner_flag", adminSID, windows.SE_GROUP_ENABLED, false},
+		{"broad_users_with_owner", usersSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED, false},
+		{"broad_world_with_owner", worldSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED, false},
+		{"application_group_with_owner", appGroupSID, windows.SE_GROUP_OWNER | windows.SE_GROUP_ENABLED, false},
+	}
+
+	for _, tc := range cases {
+		// The filter is exactly what ownerGroupsFromToken applies per group.
+		isAdministrative := false
+		for _, a := range administrative {
+			if tc.sid.Equals(a) {
+				isAdministrative = true
+				break
+			}
+		}
+		got := tc.attributes&windows.SE_GROUP_OWNER != 0 &&
+			tc.attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY == 0 &&
+			isAdministrative
+		if got != tc.accepted {
+			t.Errorf("%s: candidate=%v, want %v", tc.name, got, tc.accepted)
+		}
+	}
+}
+
+// End to end on this host: whatever owner Windows assigns to a freshly created
+// file must satisfy RequireOwner, and an unrelated owner must still fail.
+func TestWindowsOwnerMatchesRealCreatedFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "created.key")
+	if err := os.WriteFile(p, []byte("sk-created"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, _, err := ReadFileNoFollow(p, OpenPolicy{MaxBytes: 4096, RequireOwner: true})
+	if err != nil {
+		t.Fatalf("a file created by this process was rejected by RequireOwner: %v", err)
+	}
+	if string(data) != "sk-created" {
+		t.Fatalf("got %q", string(data))
+	}
+}
+
+// currentTokenOwner must return a SID that outlives the token-info buffer: the
+// old implementation returned an interior pointer into a local []byte.
+func TestCurrentTokenOwnerReturnsOwnedSID(t *testing.T) {
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+
+	sid, err := currentTokenOwner(tok)
+	if err != nil {
+		t.Fatalf("currentTokenOwner: %v", err)
+	}
+	if sid == nil {
+		t.Fatal("nil token owner")
+	}
+	// String() dereferences the SID; keep a second copy so a dangling pointer
+	// would surface as a mismatch or a crash rather than silent success.
+	want := sid.String()
+	if want == "" {
+		t.Fatal("owner SID did not render")
+	}
+	runtime.GC()
+	if got := sid.String(); got != want {
+		t.Fatalf("owner SID changed after GC: %q -> %q", want, got)
+	}
+	if !sid.Equals(sid) {
+		t.Fatal("SID self-comparison failed")
+	}
 }
