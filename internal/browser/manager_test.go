@@ -35,6 +35,7 @@ type fakeBackend struct {
 	lastSnapshotOpts nabdbrowse.SnapshotOptions
 	lastExtractOpts  nabdbrowse.ExtractOptions
 	extractCalls     int
+	pngBytes         []byte
 }
 
 func (f *fakeBackend) ID() string            { return f.id }
@@ -166,7 +167,13 @@ func (f *fakeBackend) Scroll(context.Context, nabdbrowse.Ref, string, ...nabdbro
 }
 
 func (f *fakeBackend) Screenshot(context.Context, ...nabdbrowse.CallOption) (*nabdbrowse.ScreenshotResult, error) {
-	return &nabdbrowse.ScreenshotResult{PNG: []byte("\x89PNG\r\n\x1a\nfake"), MimeType: "image/png", UntrustedData: true}, nil
+	f.mu.Lock()
+	data := f.pngBytes
+	f.mu.Unlock()
+	if len(data) == 0 {
+		data = []byte("\x89PNG\r\n\x1a\nfake")
+	}
+	return &nabdbrowse.ScreenshotResult{PNG: data, MimeType: "image/png", UntrustedData: true}, nil
 }
 
 type fakeControl struct {
@@ -613,4 +620,402 @@ func TestEmbeddedSkillMarkdownMatchesRepoFile(t *testing.T) {
 	if got := []byte(nabdbrowse.SkillMarkdown()); !bytes.Equal(got, want) {
 		t.Fatalf(".agents/skills/nabd-browse/SKILL.md is not byte-identical to nabdbrowse.SkillMarkdown() (file %d bytes, library %d bytes)", len(want), len(got))
 	}
+}
+
+func TestF002StartRequestProfilePolicy(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	var capturedOpts []nabdbrowse.Options
+	mgr, err := NewManager(Config{
+		Workspace: ws,
+		Opener: func(_ context.Context, opts nabdbrowse.Options) (Backend, Approver, error) {
+			capturedOpts = append(capturedOpts, opts)
+			b := &fakeBackend{id: fmt.Sprintf("s%d", len(capturedOpts))}
+			return b, &fakeControl{backend: b}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	badReqs := []struct {
+		name string
+		req  StartRequest
+	}{
+		{"outside_abs_path", StartRequest{Profile: "persistent", UserDataDir: outside}},
+		{"traversal_dotdot", StartRequest{Profile: "persistent", UserDataDir: "../outside"}},
+		{"nested_traversal", StartRequest{Profile: "persistent", UserDataDir: "ok/../../outside"}},
+		{"reserved_git", StartRequest{Profile: "persistent", UserDataDir: ".git/hooks"}},
+		{"reserved_nabd", StartRequest{Profile: "persistent", UserDataDir: ".nabd/x"}},
+		{"persistent_missing_dir", StartRequest{Profile: "persistent", UserDataDir: ""}},
+		{"ephemeral_with_dir", StartRequest{Profile: "ephemeral", UserDataDir: "prof1"}},
+		{"trailing_dot", StartRequest{Profile: "persistent", UserDataDir: "prof."}},
+	}
+	for _, tc := range badReqs {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := mgr.Start(context.Background(), tc.req); err == nil {
+				t.Fatalf("expected Start(%+v) to reject invalid user_data_dir", tc.req)
+			}
+		})
+	}
+
+	// Symlink escape along .nabd/browse-profiles must be rejected.
+	if err := os.MkdirAll(filepath.Join(ws, ".nabd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profilesDir := filepath.Join(ws, ".nabd", "browse-profiles")
+	if err := os.Symlink(outside, profilesDir); err == nil {
+		if _, err := mgr.Start(context.Background(), StartRequest{Profile: "persistent", UserDataDir: "sym-escape"}); err == nil {
+			t.Fatal("expected symlinked browse-profiles directory to be rejected")
+		}
+		_ = os.Remove(profilesDir)
+	}
+
+	// Valid relative persistent profile succeeds and is confined under .nabd/browse-profiles/.
+	info, err := mgr.Start(context.Background(), StartRequest{
+		Mode:        "interactive-approval",
+		Profile:     "persistent",
+		UserDataDir: "shop-session",
+	})
+	if err != nil {
+		t.Fatalf("valid persistent profile failed: %v", err)
+	}
+	if info.SessionID == "" {
+		t.Fatal("expected non-empty session_id")
+	}
+	wantDir := filepath.Join(ws, ".nabd", "browse-profiles", "shop-session")
+	if len(capturedOpts) != 1 || capturedOpts[0].UserDataDir != wantDir {
+		t.Fatalf("captured UserDataDir = %+v, want %q", capturedOpts, wantDir)
+	}
+	if _, err := os.Stat(wantDir); err != nil {
+		t.Fatalf("expected confined profile directory %q to exist: %v", wantDir, err)
+	}
+}
+
+func TestF005ScreenshotStorageBoundsAndSafety(t *testing.T) {
+	t.Run("max_single_screenshot_size", func(t *testing.T) {
+		ws := t.TempDir()
+		fb := &fakeBackend{id: "sess_max", pngBytes: bytes.Repeat([]byte("A"), 256)}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.shotMaxBytes = 128
+
+		info, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if _, err := mgr.Screenshot(context.Background(), info.SessionID, "too big"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected max screenshot size rejection, got err=%v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(ws, ".nabd", shotDirName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no screenshot dir created on oversized capture, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("max_count_and_total_quota_cleanup", func(t *testing.T) {
+		ws := t.TempDir()
+		clock := time.Unix(1_700_000_000, 0)
+		var clockMu sync.Mutex
+		fb1 := &fakeBackend{id: "sess_one", pngBytes: bytes.Repeat([]byte("1"), 100)}
+		fb2 := &fakeBackend{id: "sess_two", pngBytes: bytes.Repeat([]byte("2"), 100)}
+		backends := map[string]*fakeBackend{"1": fb1, "2": fb2}
+		nextIdx := 0
+
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Now: func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				clock = clock.Add(time.Second)
+				return clock
+			},
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				nextIdx++
+				fb := backends[fmt.Sprintf("%d", nextIdx)]
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.shotMaxBytes = 512
+		mgr.shotMaxPerSess = 2
+		mgr.shotMaxCount = 3
+		mgr.shotMaxTotal = 250 // fits at most two 100-byte screenshots
+
+		s1, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start s1: %v", err)
+		}
+		s2, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start s2: %v", err)
+		}
+
+		// Take 3 captures in s1 -> per-session cap (2) and total byte quota (250) retain at most 2.
+		for i := 0; i < 3; i++ {
+			if _, err := mgr.Screenshot(context.Background(), s1.SessionID, "s1"); err != nil {
+				t.Fatalf("s1 screenshot %d: %v", i, err)
+			}
+		}
+		// Take 2 captures in s2 -> total byte quota (250) evicts s1 captures.
+		var latest string
+		for i := 0; i < 2; i++ {
+			shot, err := mgr.Screenshot(context.Background(), s2.SessionID, "s2")
+			if err != nil {
+				t.Fatalf("s2 screenshot %d: %v", i, err)
+			}
+			latest = filepath.Base(shot.Path)
+		}
+
+		entries, err := os.ReadDir(filepath.Join(ws, ".nabd", shotDirName))
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("retained count = %d, want 2 (250B quota / 100B shots)", len(entries))
+		}
+		var totalBytes int64
+		var foundLatest bool
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			totalBytes += info.Size()
+			if e.Name() == latest {
+				foundLatest = true
+			}
+		}
+		if totalBytes > 250 {
+			t.Fatalf("total screenshot bytes = %d, exceeds quota 250", totalBytes)
+		}
+		if !foundLatest {
+			t.Fatalf("latest screenshot %q missing after eviction", latest)
+		}
+	})
+
+	t.Run("concurrent_captures_bounded", func(t *testing.T) {
+		ws := t.TempDir()
+		fb := &fakeBackend{id: "sess_conc", pngBytes: bytes.Repeat([]byte("C"), 64)}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.shotMaxPerSess = 4
+		mgr.shotMaxCount = 4
+		mgr.shotMaxTotal = 1024
+
+		s, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := mgr.Screenshot(context.Background(), s.SessionID, "concurrent")
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent Screenshot failed: %v", err)
+			}
+		}
+		entries, err := os.ReadDir(filepath.Join(ws, ".nabd", shotDirName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 4 {
+			t.Fatalf("retained count after concurrent captures = %d, want 4", len(entries))
+		}
+	})
+
+	t.Run("invalid_and_traversal_shot_dir_rejected", func(t *testing.T) {
+		ws := t.TempDir()
+		badDirs := []string{
+			"../outside",
+			"sub/../../escape",
+			".git/shots",
+			filepath.Join(ws, ".git", "shots"),
+			"shots\x00bad",
+			string([]byte{0xff, 0xfe}),
+		}
+		for _, bad := range badDirs {
+			fb := &fakeBackend{id: "sess_bad"}
+			mgr, err := NewManager(Config{
+				Workspace: ws,
+				ShotDir:   bad,
+				Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+					return fb, &fakeControl{backend: fb}, nil
+				},
+			})
+			if err != nil {
+				continue
+			}
+			s, err := mgr.Start(context.Background(), StartRequest{})
+			if err == nil {
+				if _, sErr := mgr.Screenshot(context.Background(), s.SessionID, "bad dir"); sErr == nil {
+					_ = mgr.Close()
+					t.Fatalf("ShotDir %q unexpectedly allowed", bad)
+				}
+			}
+			_ = mgr.Close()
+		}
+	})
+
+	t.Run("partial_write_temp_file_cleaned", func(t *testing.T) {
+		ws := t.TempDir()
+		fb := &fakeBackend{id: "sess_fail", pngBytes: []byte("PNGDATA")}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.writeShotHook = func(root *os.Root, tmpName string, data []byte) error {
+			f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			_, _ = f.Write(data[:3])
+			_ = f.Close()
+			return errors.New("simulated partial write failure")
+		}
+
+		s, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "partial"); err == nil {
+			t.Fatal("expected partial write failure")
+		}
+		entries, err := os.ReadDir(filepath.Join(ws, ".nabd", shotDirName))
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected leftover temp files to be cleaned up, found %d entries", len(entries))
+		}
+	})
+
+	t.Run("symlink_attempts_rejected", func(t *testing.T) {
+		ws := t.TempDir()
+		outside := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".nabd"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		shotsPath := filepath.Join(ws, ".nabd", shotDirName)
+		if err := os.Symlink(outside, shotsPath); err != nil {
+			t.Skipf("symlink creation unsupported: %v", err)
+		}
+
+		fb := &fakeBackend{id: "sess_sym"}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		s, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "symlink dir"); err == nil {
+			t.Fatal("expected symlinked screenshot directory to be rejected")
+		}
+		_ = os.Remove(shotsPath)
+		if err := os.MkdirAll(shotsPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "secret.png"), filepath.Join(shotsPath, "evil.png")); err == nil {
+			if _, err := mgr.Screenshot(context.Background(), s.SessionID, "symlink file"); err == nil {
+				t.Fatal("expected symlink inside screenshot directory to be rejected")
+			}
+		}
+	})
+
+	t.Run("quota_exhaustion_and_disk_full_cleanup", func(t *testing.T) {
+		ws := t.TempDir()
+		shotsPath := filepath.Join(ws, ".nabd", shotDirName)
+		if err := os.MkdirAll(shotsPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Non-PNG regular file occupies quota without being evictable as a screenshot.
+		if err := os.WriteFile(filepath.Join(shotsPath, "blocker.dat"), bytes.Repeat([]byte("X"), 120), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fb := &fakeBackend{id: "sess_disk", pngBytes: bytes.Repeat([]byte("P"), 40)}
+		mgr, err := NewManager(Config{
+			Workspace: ws,
+			Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+				return fb, &fakeControl{backend: fb}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+		mgr.shotMaxTotal = 140 // 120 blocker + 40 new > 140
+
+		s, err := mgr.Start(context.Background(), StartRequest{})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "over quota"); err == nil || !strings.Contains(err.Error(), "storage quota") {
+			t.Fatalf("expected storage quota exhausted error, got %v", err)
+		}
+		if err := os.Remove(filepath.Join(shotsPath, "blocker.dat")); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate disk-full during write after passing quota checks; temp file must be removed.
+		mgr.writeShotHook = func(root *os.Root, tmpName string, _ []byte) error {
+			f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			_ = f.Close()
+			return errors.New("ENOSPC: no space left on device")
+		}
+		if _, err := mgr.Screenshot(context.Background(), s.SessionID, "enospc"); err == nil || !strings.Contains(err.Error(), "ENOSPC") {
+			t.Fatalf("expected simulated ENOSPC failure, got %v", err)
+		}
+		leftovers, err := os.ReadDir(shotsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("expected zero leftover files after ENOSPC cleanup, got %d", len(leftovers))
+		}
+	})
 }

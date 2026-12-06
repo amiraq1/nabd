@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/amiraq1/nabd/internal/llm"
@@ -17,12 +18,17 @@ import (
 
 func newProjectTestModel(t *testing.T, dir string, client llm.Client, mode ...AutoApproveMode) uiModel {
 	t.Helper()
+	return newProjectTestModelWithTimeout(t, dir, client, projectScanTimeout, mode...)
+}
+
+func newProjectTestModelWithTimeout(t *testing.T, dir string, client llm.Client, scanTimeout time.Duration, mode ...AutoApproveMode) uiModel {
+	t.Helper()
 	reg, err := tools.NewRegistry(dir, nil)
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	t.Cleanup(func() { _ = reg.Close() })
-	return initialModel(reg, client, mode...)
+	return initialModelWithOptions(reg, client, resolveUILang(nil, os.Getenv), scanTimeout, mode...)
 }
 
 func writeProjectFile(t *testing.T, path string, data []byte) {

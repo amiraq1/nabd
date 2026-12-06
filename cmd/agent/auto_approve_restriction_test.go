@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/amiraq1/nabd/internal/browser"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -141,5 +142,34 @@ func TestModeChangeDoesNotAuthorizeQueuedTools(t *testing.T) {
 	m = next.(uiModel)
 	if !m.awaitingApproval {
 		t.Fatal("disabling auto-approval did not take effect for a queued tool call")
+	}
+}
+
+func TestF002AutoApproveAllDoesNotBypassBrowserStart(t *testing.T) {
+	dir := t.TempDir()
+	m := newTestAgentModel(t, dir, AutoApproveAll)
+	if err := m.registry.EnableBrowse(browser.Config{Workspace: dir}); err != nil {
+		t.Fatalf("EnableBrowse: %v", err)
+	}
+	m.toolQueueMode = AutoApproveAll
+
+	tc := ToolCall{ID: "call-browser-start", Type: "function"}
+	tc.Function.Name = "browser_start"
+	tc.Function.Arguments = `{"mode":"interactive-approval","profile":"persistent","user_data_dir":"safe-profile"}`
+	m.pendingTools = []ToolCall{tc}
+
+	next, cmd := m.advance()
+	um := next.(uiModel)
+	if cmd != nil {
+		t.Fatalf("browser_start launched automatically under AutoApproveAll (%v)", cmd)
+	}
+	if !um.awaitingApproval {
+		t.Fatal("AutoApproveAll bypassed manual approval gate for browser_start")
+	}
+	if !strings.Contains(um.approval.Summary, "profile_name: safe-profile") || !strings.Contains(um.approval.Summary, "browse-profiles") {
+		t.Fatalf("unexpected browser_start approval preview:\n%s", um.approval.Summary)
+	}
+	if um.approval.IdentitySHA256 == "" {
+		t.Fatal("expected IdentitySHA256 to bind browser_start approval preview")
 	}
 }

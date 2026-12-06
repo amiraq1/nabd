@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -288,19 +289,65 @@ func (r *Registry) OpenAITools() []map[string]any {
 	return out
 }
 
-// RequiresApproval reports whether a tool must be approved before running.
-// Unknown tools and every tool that is not explicitly read-only require
-// approval.
-func (r *Registry) RequiresApproval(name string) bool {
+// ToolApprovalClass classifies a tool's runtime authorization policy.
+type ToolApprovalClass int
+
+const (
+	// ToolClassUnknown fails closed as requiring manual approval.
+	ToolClassUnknown ToolApprovalClass = iota
+	// ToolClassReadOnly executes without interactive approval.
+	ToolClassReadOnly
+	// ToolClassApprovalRequired requires interactive or auto-approved confirmation.
+	ToolClassApprovalRequired
+	// ToolClassManualApproval always requires explicit human approval.
+	ToolClassManualApproval
+	// ToolClassHostGated obtains out-of-band human approval at execution time.
+	ToolClassHostGated
+)
+
+// ApprovalClass returns the authoritative runtime authorization class for name.
+func (r *Registry) ApprovalClass(name string) ToolApprovalClass {
 	spec, ok := r.handlers[name]
 	if !ok {
-		return true
+		return ToolClassUnknown
 	}
 	if spec.HostGated {
-		// The tool performs its own approved-by-a-human check while running.
-		return false
+		return ToolClassHostGated
 	}
-	return !spec.ReadOnly
+	if spec.ReadOnly {
+		return ToolClassReadOnly
+	}
+	if _, manual := manuallyApprovedTools[name]; manual {
+		return ToolClassManualApproval
+	}
+	return ToolClassApprovalRequired
+}
+
+// ToolNamesByClass returns the sorted names of registered tools matching class.
+func (r *Registry) ToolNamesByClass(class ToolApprovalClass) []string {
+	if r == nil {
+		return nil
+	}
+	var names []string
+	for name := range r.handlers {
+		if r.ApprovalClass(name) == class {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RequiresApproval reports whether a tool must be pre-approved before running.
+// Unknown tools and non-read-only tools require pre-approval, except host-gated
+// tools which enforce out-of-band human approval during execution.
+func (r *Registry) RequiresApproval(name string) bool {
+	switch r.ApprovalClass(name) {
+	case ToolClassReadOnly, ToolClassHostGated:
+		return false
+	default:
+		return true
+	}
 }
 
 // manuallyApprovedTools must be approved by a human on every call, including
@@ -308,40 +355,37 @@ func (r *Registry) RequiresApproval(name string) bool {
 // scoped to exactly these tools: it says nothing about whether other tools
 // start subprocesses under their own policy.
 var manuallyApprovedTools = map[string]struct{}{
-	"go_verify":   {},
-	"mcp_call":    {},
-	"web_search":  {},
-	"web_fetch":   {},
-	"memory_save": {},
+	"browser_start": {},
+	"go_verify":     {},
+	"mcp_call":      {},
+	"web_search":    {},
+	"web_fetch":     {},
+	"memory_save":   {},
 }
 
 // RequiresManualApproval reports whether auto-approval is refused for this
 // tool. Callers must fall back to an interactive decision instead of guessing.
 func (r *Registry) RequiresManualApproval(name string) bool {
-	if spec, ok := r.handlers[name]; ok && spec.HostGated {
+	switch r.ApprovalClass(name) {
+	case ToolClassUnknown, ToolClassManualApproval, ToolClassHostGated:
 		return true
+	default:
+		return false
 	}
-	_, ok := manuallyApprovedTools[name]
-	return ok
 }
 
 // IsHostGated reports whether a tool obtains its own out-of-band human
 // approval while it executes.
 func (r *Registry) IsHostGated(name string) bool {
-	spec, ok := r.handlers[name]
-	return ok && spec.HostGated
+	return r.ApprovalClass(name) == ToolClassHostGated
 }
 
 // IsReadOnly reports whether a registered tool is marked ReadOnly.
 func (r *Registry) IsReadOnly(name string) bool {
-	spec, ok := r.handlers[name]
-	if !ok {
-		return false
-	}
-	return spec.ReadOnly
+	return r.ApprovalClass(name) == ToolClassReadOnly
 }
 
-// Has reports whether a tool is registered.
+// NeedsApproval is an alias for RequiresApproval.
 func (r *Registry) NeedsApproval(name string) bool { return r.RequiresApproval(name) }
 
 func (r *Registry) Has(name string) bool {
@@ -1078,7 +1122,7 @@ func (r *Registry) verifyAndBindFileApproval(ctx context.Context, name string, r
 // RecordDenied records a user rejection without storing raw arguments.
 // A logging error never turns a rejection into an approval.
 func (r *Registry) RecordDenied(name string, rawArgs json.RawMessage) error {
-	if !r.Has(name) || !r.RequiresApproval(name) {
+	if !r.Has(name) || r.IsReadOnly(name) {
 		return fmt.Errorf("tool %q is not a registered approval tool", name)
 	}
 	hash := hashBytes(rawArgs)
@@ -1162,8 +1206,20 @@ func (r *Registry) approveWithState(name string, rawArgs json.RawMessage, state 
 	if !ok {
 		return Approval{}, fmt.Errorf("unknown tool %q", name)
 	}
+	if spec.HostGated {
+		return Approval{}, fmt.Errorf("tool %q uses host approval gate and cannot be pre-approved", name)
+	}
 	if spec.ReadOnly {
 		return Approval{}, fmt.Errorf("tool %q does not require approval", name)
+	}
+
+	// Every approval token is issued only for argument bytes that the strict
+	// decoder accepts. A duplicate key, unknown field or trailing token would
+	// otherwise be reviewed as one value and executed as another, so it is
+	// rejected here, before the audit write and before any token exists.
+	if err := validateApprovalArgs(name, rawArgs); err != nil {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hashBytes(rawArgs), Reason: "malformed arguments"})
+		return Approval{}, err
 	}
 
 	if name == "web_fetch" {
@@ -1193,6 +1249,16 @@ func (r *Registry) approveWithState(name string, rawArgs json.RawMessage, state 
 		}
 		if identity != "" && identity != canonicalID {
 			return Approval{}, fmt.Errorf("memory_save canonical request identity mismatch")
+		}
+		identity = canonicalID
+	}
+	if name == "browser_start" {
+		_, _, canonicalID, err := r.CanonicalBrowserStart(rawArgs)
+		if err != nil {
+			return Approval{}, err
+		}
+		if identity != "" && identity != canonicalID {
+			return Approval{}, fmt.Errorf("browser_start canonical request identity mismatch")
 		}
 		identity = canonicalID
 	}
@@ -1239,6 +1305,10 @@ func (r *Registry) RunApproved(ctx context.Context, name string, rawArgs json.Ra
 	}
 	hash := hashBytes(rawArgs)
 
+	if spec.HostGated {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hash, Reason: "tool requires host approval gate"})
+		return fmt.Sprintf("Error: tool %q uses host approval gate; pre-issued tokens are not accepted", name)
+	}
 	if spec.ReadOnly {
 		_ = r.logEvent(audit.Event{Event: "requested", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs)})
 		return r.execute(ctx, spec, name, rawArgs, hash)
@@ -1296,7 +1366,11 @@ func (r *Registry) execute(ctx context.Context, spec ToolSpec, name string, rawA
 	out, err := spec.Execute(ctx, rawArgs)
 	if err != nil {
 		result := fmt.Sprintf("Error: %v\nOutput:\n%s", err, truncateOutputWithCap(out, outCap))
-		_ = r.logEvent(audit.Event{Event: "failed", Tool: name, ArgsSHA256: hash, ResultSHA256: hashBytes([]byte(result))})
+		if spec.HostGated && errors.Is(err, browser.ErrHumanRejected) {
+			_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hash, Detail: r.toolDetail(name, rawArgs), Reason: "user rejected"})
+		} else {
+			_ = r.logEvent(audit.Event{Event: "failed", Tool: name, ArgsSHA256: hash, ResultSHA256: hashBytes([]byte(result))})
+		}
 		return result
 	}
 	result := truncateOutputWithCap(out, outCap)
@@ -1313,11 +1387,16 @@ func (r *Registry) execute(ctx context.Context, spec ToolSpec, name string, rawA
 func (r *Registry) expectedApprovalIdentity(name string, rawArgs json.RawMessage) (string, error) {
 	switch name {
 	case "mcp_call":
-		var p struct {
-			Command string `json:"command"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", err
+		// Decode the full documented argument object (command, tool, arguments).
+		// A struct that only knows "command" would reject the legitimate payload
+		// under DisallowUnknownFields, so the identity path uses the same
+		// mcpCallArgs shape the executor and the approval preview validate.
+		var p mcpCallArgs
+		// mcp_call is only reachable after approval, so the identity must be
+		// derived from a strictly decoded command: a duplicate "command" key
+		// must not resolve to a different server than the one reviewed.
+		if err := decodeStrictApprovalArgs(rawArgs, &p); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
 		}
 		identity, err := r.MCPIdentity(p.Command)
 		if err != nil {
@@ -1338,6 +1417,12 @@ func (r *Registry) expectedApprovalIdentity(name string, rawArgs json.RawMessage
 		return identity, nil
 	case "memory_save":
 		_, identity, err := r.CanonicalMemorySave(rawArgs)
+		if err != nil {
+			return "", err
+		}
+		return identity, nil
+	case "browser_start":
+		_, _, identity, err := r.CanonicalBrowserStart(rawArgs)
 		if err != nil {
 			return "", err
 		}
@@ -1649,13 +1734,16 @@ func (r *Registry) rollbackCreatedDirs(created []string) {
 // executeCreate creates a brand-new file while holding the in-process write
 // mutex. Cross-process exclusion is applied by the caller.
 func (r *Registry) executeCreate(ctx context.Context, args json.RawMessage) (string, error) {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-
+	// Reject malformed arguments before taking the write lock, exactly like the
+	// approval preview does, so a rejected request cannot block other writers.
 	p, err := parseCreateParams(args)
 	if err != nil {
 		return "", err
 	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
 	rel, err := r.resolveSafePath(p.Path)
 	if err != nil {
 		return "", err
@@ -1717,15 +1805,17 @@ func (r *Registry) executeCreate(ctx context.Context, args json.RawMessage) (str
 // executeEdit performs the edit while holding the in-process write mutex.
 // Cross-process exclusion is applied by the caller.
 func (r *Registry) executeEdit(ctx context.Context, args json.RawMessage) (string, error) {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
 	var p struct {
 		Path    string `json:"path"`
 		OldText string `json:"old_text"`
 		NewText string `json:"new_text"`
 	}
-	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
+	// Decode with the same strictness as the approval preview: duplicate keys,
+	// unknown fields and trailing tokens must fail here too, otherwise the
+	// reviewed bytes and the executed bytes could diverge. Validation happens
+	// before the write lock so a malformed request never holds it.
+	if err := decodeStrictApprovalArgs(args, &p); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if p.OldText == "" {
 		return "", fmt.Errorf("old_text cannot be empty")
@@ -1733,6 +1823,9 @@ func (r *Registry) executeEdit(ctx context.Context, args json.RawMessage) (strin
 	if p.OldText == p.NewText {
 		return "", fmt.Errorf("old_text and new_text are identical")
 	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 
 	rel, err := r.resolveSafePath(p.Path)
 	if err != nil {
@@ -1808,11 +1901,13 @@ func (r *Registry) registerOtherTools() {
 		ReadOnly:    false,
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"pkg":{"type":"string","description":"Package pattern, default ./..."}}}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var p struct {
-				Pkg string `json:"pkg"`
-			}
-			if err := json.Unmarshal(args, &p); err != nil {
-				return "", err
+			var p goVerifyArgs
+			// Empty arguments are allowed (the pattern defaults to ./...), but a
+			// supplied object is decoded with the approval-grade rules.
+			if len(bytes.TrimSpace(args)) > 0 {
+				if err := decodeStrictApprovalArgs(args, &p); err != nil {
+					return "", fmt.Errorf("invalid arguments: %w", err)
+				}
 			}
 			pkg, err := r.validatePkgPattern(p.Pkg)
 			if err != nil {
@@ -1877,7 +1972,11 @@ func (r *Registry) registerOtherTools() {
 		Name:        "repo_map",
 		Description: "Generate a compact, deterministic structural map of Go packages, types, methods, and functions in the workspace using Go AST. Read-only and resource-bounded (12 KiB cap).",
 		ReadOnly:    true,
-		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative directory or file path to map (default .)"},"include_unexported":{"type":"boolean","description":"Include unexported symbols (default false)"},"max_files":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of non-test Go files to analyze (default 100, max 400)"}}}`),
+		// The tool already truncates its own output to maxRepoMapOutputBytes
+		// (12 KiB); declaring it here keeps the registry from applying the
+		// 4096-byte default on top and cutting the map in half.
+		MaxOutputBytes: maxRepoMapOutputBytes,
+		Parameters:     json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative directory or file path to map (default .)"},"include_unexported":{"type":"boolean","description":"Include unexported symbols (default false)"},"max_files":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of non-test Go files to analyze (default 100, max 400)"}}}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
 			return r.repoMap(ctx, args)
 		},
@@ -1900,13 +1999,9 @@ func (r *Registry) registerOtherTools() {
 		ReadOnly:    false,
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Command to start the MCP server (e.g. nabd-mcp)"},"tool":{"type":"string","description":"Name of the tool to call on the MCP server"},"arguments":{"type":"object","description":"Arguments to pass to the tool"}},"required":["command","tool"]}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var p struct {
-				Command   string                 `json:"command"`
-				Tool      string                 `json:"tool"`
-				Arguments map[string]interface{} `json:"arguments"`
-			}
-			if err := json.Unmarshal(args, &p); err != nil {
-				return "", err
+			var p mcpCallArgs
+			if err := decodeStrictApprovalArgs(args, &p); err != nil {
+				return "", fmt.Errorf("invalid arguments: %w", err)
 			}
 			if p.Command == "" || p.Tool == "" {
 				return "", fmt.Errorf("command and tool are required")

@@ -567,14 +567,19 @@ func discoverProjectSkills(ctx context.Context, root *os.Root) skillsDiscoveryRe
 			return true
 		})
 
+	if incomplete {
+		res.SkillsIncomplete = true
+	}
 	if scanErr != nil {
 		if !errors.Is(scanErr, os.ErrNotExist) {
 			res.SkillsError = summarizeProjectFileError(".agents/skills", scanErr)
+			if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+				res.SkillsIncomplete = true
+				addSkip("scan timeout reached")
+			}
 		}
+		sort.Strings(res.SkillsSkipReasons)
 		return res
-	}
-	if incomplete {
-		res.SkillsIncomplete = true
 	}
 	sort.Strings(res.SkillsSkipReasons)
 	return res

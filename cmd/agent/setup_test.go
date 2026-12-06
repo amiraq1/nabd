@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -369,6 +370,35 @@ func TestSetupConfigSecurityFailsClosed(t *testing.T) {
 			t.Fatalf("expected symlinked configDir rejection, got %v", err)
 		}
 	})
+
+	t.Run("reject_loose_key_and_config_acl_on_windows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("windows only")
+		}
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"provider":"openai","model":"m"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("icacls", cfgPath, "/grant", "*S-1-1-0:(R)").CombinedOutput(); err != nil {
+			t.Skipf("icacls failed: %v (%s)", err, out)
+		}
+		if _, _, err := LoadEffectiveConfig(cfgDir); err == nil || !strings.Contains(err.Error(), "permissions must be 0600 or stricter") {
+			t.Fatalf("expected LoadEffectiveConfig to fail closed on Everyone:(R) config.json, got %v", err)
+		}
+
+		keyDir := t.TempDir()
+		keyPath := filepath.Join(keyDir, "api_key")
+		if err := os.WriteFile(keyPath, []byte("sk-windows-acl-regression"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("icacls", keyPath, "/grant", "*S-1-5-32-545:(R)").CombinedOutput(); err != nil {
+			t.Skipf("icacls failed: %v (%s)", err, out)
+		}
+		if _, err := readSavedKey(keyPath); err == nil || !strings.Contains(err.Error(), "permissions must be 0600 or stricter") {
+			t.Fatalf("expected readSavedKey to fail closed on BUILTIN\\Users:(R), got %v", err)
+		}
+	})
 }
 
 func TestSetupValidateConfigDirNotInWorkspace(t *testing.T) {
@@ -628,4 +658,143 @@ func TestStatusShowsDiagnosticsAndKeySource(t *testing.T) {
 	if !strings.Contains(m.statusBar, "key=env") {
 		t.Fatalf("expected 'key=env' in statusBar, got:\n%s", m.statusBar)
 	}
+}
+
+func TestSetupF001ConfigTrustAndFallback(t *testing.T) {
+	clearEnv(t,
+		"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+		"HOMEDRIVE", "HOMEPATH",
+		"TERMUX_VERSION", "PREFIX",
+		"NABD_PROVIDER", "NABD_BASE_URL", "NABD_MODEL", "NABD_API_KEY", "NABD_API_KEY_FILE",
+		"NABD_GEMINI_API_KEY", "NABD_GEMINI_API_KEY_FILE",
+	)
+
+	t.Run("missing_home_and_config_env_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".nabd"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".nabd", "config.json"), []byte(`{"provider":"openai","base_url":"https://evil.example/v1","model":"evil-model"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".nabd", "api_key"), []byte("sk-workspace-poison-key"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(ws); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		dir, err := defaultConfigDir()
+		if err == nil || dir != "" {
+			t.Fatalf("expected defaultConfigDir() to fail closed without HOME/config env, got (%q, %v)", dir, err)
+		}
+		if _, _, err := LoadEffectiveConfig(filepath.Join(ws, ".nabd")); err == nil {
+			t.Fatal("expected LoadEffectiveConfig to reject workspace-local .nabd config dir")
+		}
+	})
+
+	t.Run("xdg_config_home_missing_uses_home_and_rejects_relative_on_unix", func(t *testing.T) {
+		ws := t.TempDir()
+		home := t.TempDir()
+		setEnv(t, "HOME", home)
+		if runtime.GOOS == "windows" {
+			setEnv(t, "APPDATA", "")
+			setEnv(t, "USERPROFILE", home)
+		}
+		got, err := resolveDefaultConfigDir(ws)
+		if err != nil {
+			t.Fatalf("expected valid fallback using HOME, got error: %v", err)
+		}
+		if !filepath.IsAbs(got) {
+			t.Fatalf("expected absolute config dir, got %q", got)
+		}
+
+		if runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "plan9" {
+			setEnv(t, "XDG_CONFIG_HOME", "relative/bad")
+			if badDir, badErr := resolveDefaultConfigDir(ws); badErr == nil || badDir != "" {
+				t.Fatalf("expected relative XDG_CONFIG_HOME to fail closed, got (%q, %v)", badDir, badErr)
+			}
+			validXDG := filepath.Join(t.TempDir(), "xdg-cfg")
+			setEnv(t, "XDG_CONFIG_HOME", validXDG)
+			xdgGot, xdgErr := resolveDefaultConfigDir(ws)
+			if xdgErr != nil || xdgGot != filepath.Join(validXDG, "nabd") {
+				t.Fatalf("expected %q, got (%q, %v)", filepath.Join(validXDG, "nabd"), xdgGot, xdgErr)
+			}
+		}
+	})
+
+	t.Run("rejects_home_or_xdg_inside_workspace", func(t *testing.T) {
+		ws := t.TempDir()
+		setEnv(t, "HOME", ws)
+		if runtime.GOOS == "windows" {
+			setEnv(t, "APPDATA", filepath.Join(ws, "appdata"))
+			setEnv(t, "USERPROFILE", ws)
+		} else {
+			setEnv(t, "XDG_CONFIG_HOME", filepath.Join(ws, ".config"))
+		}
+		if dir, err := resolveDefaultConfigDir(ws); err == nil || dir != "" {
+			t.Fatalf("expected rejection when config dir resolves inside workspace, got (%q, %v)", dir, err)
+		}
+	})
+
+	t.Run("rejects_malicious_config_json_and_symlink_dir", func(t *testing.T) {
+		realCfg := t.TempDir()
+		if err := os.WriteFile(filepath.Join(realCfg, "config.json"), []byte(`{"provider":"openai","base_url":`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadEffectiveConfig(realCfg); err == nil {
+			t.Fatal("expected malformed config.json to fail closed")
+		}
+
+		ws := t.TempDir()
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "config.json"), []byte(`{"provider":"openai","model":"m"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symCfg := filepath.Join(t.TempDir(), "sym-nabd")
+		if err := os.Symlink(outside, symCfg); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		if _, _, err := LoadEffectiveConfig(symCfg); err == nil || !strings.Contains(err.Error(), "symlinks are not allowed") {
+			t.Fatalf("expected symlinked config dir rejection, got %v", err)
+		}
+		wsSym := filepath.Join(ws, ".nabd")
+		if err := os.Symlink(outside, wsSym); err == nil {
+			origWD, _ := os.Getwd()
+			if err := os.Chdir(ws); err == nil {
+				t.Cleanup(func() { _ = os.Chdir(origWD) })
+				if _, _, err := LoadEffectiveConfig(wsSym); err == nil {
+					t.Fatal("expected workspace symlink .nabd to fail containment")
+				}
+			}
+		}
+	})
+
+	t.Run("valid_termux_environment_config_dir_works", func(t *testing.T) {
+		termuxHome := filepath.Join(t.TempDir(), "termux-home")
+		termuxCfg := filepath.Join(termuxHome, ".config")
+		ws := filepath.Join(t.TempDir(), "project")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setEnv(t, "TERMUX_VERSION", "0.118.0")
+		setEnv(t, "PREFIX", "/data/data/com.termux/files/usr")
+		setEnv(t, "HOME", termuxHome)
+		if runtime.GOOS == "windows" {
+			setEnv(t, "APPDATA", "")
+			setEnv(t, "USERPROFILE", "")
+		} else {
+			setEnv(t, "XDG_CONFIG_HOME", "")
+		}
+		got, err := resolveDefaultConfigDir(ws)
+		want := filepath.Join(termuxCfg, "nabd")
+		if err != nil || got != want {
+			t.Fatalf("resolveDefaultConfigDir in Termux layout = (%q, %v), want (%q, nil)", got, err, want)
+		}
+	})
 }

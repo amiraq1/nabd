@@ -31,19 +31,49 @@ type SavedConfig struct {
 }
 
 // defaultConfigDir returns the standard configuration directory for NabdCoder.
-func defaultConfigDir() string {
+// It fails closed when a trusted, non-workspace directory cannot be determined.
+func defaultConfigDir() (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolving working directory: %w", err)
+	}
+	return resolveDefaultConfigDir(cwd)
+}
+
+func resolveDefaultConfigDir(workspaceDir string) (string, error) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "plan9" {
+		if xdg, set := os.LookupEnv("XDG_CONFIG_HOME"); set && xdg != "" {
+			if strings.TrimSpace(xdg) == "" || !filepath.IsAbs(xdg) {
+				return "", fmt.Errorf("invalid XDG_CONFIG_HOME %q: must be an absolute path", xdg)
+			}
+		}
+	}
+
 	configDir, err := os.UserConfigDir()
-	if err != nil || configDir == "" {
+	var candidate string
+	if err != nil || strings.TrimSpace(configDir) == "" {
 		home := os.Getenv("HOME")
 		if home == "" {
 			home = os.Getenv("USERPROFILE")
 		}
-		if home != "" {
-			return filepath.Join(home, ".config", "nabd")
+		if strings.TrimSpace(home) == "" {
+			return "", errors.New("cannot determine trusted configuration directory: HOME, USERPROFILE, and user config dir are unset")
 		}
-		return ".nabd"
+		if !filepath.IsAbs(home) {
+			return "", fmt.Errorf("invalid home directory %q: must be an absolute path", home)
+		}
+		candidate = filepath.Join(home, ".config", "nabd")
+	} else {
+		if !filepath.IsAbs(configDir) {
+			return "", fmt.Errorf("invalid user configuration directory %q: must be an absolute path", configDir)
+		}
+		candidate = filepath.Join(configDir, "nabd")
 	}
-	return filepath.Join(configDir, "nabd")
+
+	if err := validateConfigDirNotInWorkspace(candidate, workspaceDir); err != nil {
+		return "", err
+	}
+	return candidate, nil
 }
 
 // validateConfigDirNotInWorkspace verifies that the configuration directory
@@ -108,8 +138,8 @@ func validateConfigDirNotInWorkspace(configDir string, workspaceDir string) erro
 
 // hasDotGitComponent reports whether p has a .git path component.
 func hasDotGitComponent(p string) bool {
-	for _, part := range strings.Split(p, string(filepath.Separator)) {
-		if part == ".git" {
+	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
+		if strings.EqualFold(part, ".git") {
 			return true
 		}
 	}
@@ -314,6 +344,13 @@ func loadSavedConfig(configDir string) (SavedConfig, error) {
 // It enforces strict provider isolation: an OpenAI key will never be sent to Gemini or vice-versa.
 // Returned keySource is one of: "env", "env_file", "saved", or "none".
 func LoadEffectiveConfig(configDir string) (llm.Config, string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return llm.Config{}, "", fmt.Errorf("resolving working directory: %w", err)
+	}
+	if err := validateConfigDirNotInWorkspace(configDir, cwd); err != nil {
+		return llm.Config{}, "", err
+	}
 	savedCfg, err := loadSavedConfig(configDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return llm.Config{}, "", fmt.Errorf("loading saved config: %w", err)

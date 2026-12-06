@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/amiraq1/nabd/internal/browser"
 	"github.com/amiraq1/nabd/internal/tools"
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -125,5 +126,34 @@ func TestPolicyMCP(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Errorf("process spawned: %v", err)
+	}
+}
+
+func TestF004MCPDeniesNonReadOnlyAndHostGatedBrowserTools(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := tools.NewRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	if err := reg.EnableBrowse(browser.Config{Workspace: dir}); err != nil {
+		t.Fatalf("EnableBrowse: %v", err)
+	}
+
+	denied := []string{
+		"browser_start",
+		"browser_goto", "browser_click", "browser_fill", "browser_fill_form",
+		"browser_select", "browser_press", "browser_scroll",
+		"memory_search", "memory_save", "go_verify", "mcp_call",
+	}
+	for _, name := range denied {
+		if !isMCPDeniedTool(reg, name) {
+			t.Errorf("isMCPDeniedTool(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"read_file", "list_dir", "grep_search"} {
+		if isMCPDeniedTool(reg, name) {
+			t.Errorf("isMCPDeniedTool(%q) = true, want false", name)
+		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +33,16 @@ const (
 
 	maxSessions    = 4
 	auditDirName   = "browse-audit"
+	profileDirName = "browse-profiles"
 	shotDirName    = "browse-shots"
 	maxSummaryLine = 480
+
+	// Screenshot storage bounds prevent unbounded disk growth from large or
+	// repeated page captures while keeping recent captures available per session.
+	maxScreenshotBytes       = 8 << 20  // 8 MiB max per single PNG
+	maxScreenshotsPerSession = 20       // max retained PNGs per session
+	maxScreenshotTotalCount  = 100      // max retained PNGs across all sessions
+	maxScreenshotTotalBytes  = 32 << 20 // 32 MiB total screenshot quota
 )
 
 // Errors returned by the manager. They never contain field values.
@@ -202,6 +211,14 @@ type Manager struct {
 	auditKeys string
 	closeOnce sync.Once
 	closeErr  error
+
+	shotMu         sync.Mutex
+	shotSeq        uint64
+	shotMaxBytes   int
+	shotMaxPerSess int
+	shotMaxCount   int
+	shotMaxTotal   int64
+	writeShotHook  func(root *os.Root, tmpName string, data []byte) error
 }
 
 type session struct {
@@ -315,6 +332,176 @@ func (m *Manager) Sessions() []SessionInfo {
 	return out
 }
 
+// ResolveStartRequest normalizes and validates a StartRequest against the
+// manager's profile containment policy without creating directories on disk.
+// When profile is "persistent" and req.UserDataDir is supplied by the model, it
+// must be a clean relative profile name confined inside <Workspace>/.nabd/browse-profiles.
+func (m *Manager) ResolveStartRequest(req StartRequest) (StartRequest, string, error) {
+	if m == nil {
+		return StartRequest{}, "", errors.New("browser: manager is nil")
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = m.cfg.Mode
+	}
+	if mode == "" {
+		mode = DefaultMode
+	}
+	if !validMode(mode) {
+		return StartRequest{}, "", fmt.Errorf("browser: invalid mode %q (use interactive-approval, read-only or custom)", req.Mode)
+	}
+	profile := strings.TrimSpace(req.Profile)
+	if profile == "" {
+		profile = m.cfg.Profile
+	}
+	if profile == "" {
+		profile = DefaultProfile
+	}
+	if !validProfile(profile) {
+		return StartRequest{}, "", fmt.Errorf("browser: invalid profile %q (use ephemeral or persistent)", req.Profile)
+	}
+
+	rawUserDir := strings.TrimSpace(req.UserDataDir)
+	hostDefaultDir := strings.TrimSpace(m.cfg.UserDataDir)
+	if profile != string(nabdbrowse.ProfilePersistent) {
+		if rawUserDir != "" || hostDefaultDir != "" {
+			return StartRequest{}, "", errors.New("browser: user_data_dir requires profile \"persistent\"")
+		}
+		return StartRequest{Mode: mode, Profile: profile}, "", nil
+	}
+
+	if rawUserDir != "" {
+		relProfile, hostPath, err := resolveConfinedProfileDir(m.cfg.Workspace, rawUserDir)
+		if err != nil {
+			return StartRequest{}, "", err
+		}
+		return StartRequest{Mode: mode, Profile: profile, UserDataDir: relProfile}, hostPath, nil
+	}
+
+	if hostDefaultDir != "" {
+		cleanHost, err := validateHostProfileDir(hostDefaultDir)
+		if err != nil {
+			return StartRequest{}, "", err
+		}
+		return StartRequest{Mode: mode, Profile: profile}, cleanHost, nil
+	}
+
+	return StartRequest{}, "", errors.New("browser: persistent profile requires a relative profile name in user_data_dir")
+}
+
+func resolveConfinedProfileDir(workspace, rawRel string) (string, string, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return "", "", errors.New("browser: persistent user_data_dir requires a configured workspace")
+	}
+	for _, r := range rawRel {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return "", "", errors.New("browser: user_data_dir contains invalid control characters")
+		}
+	}
+	if filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" ||
+		strings.HasPrefix(rawRel, "/") || strings.HasPrefix(rawRel, `\`) ||
+		strings.ContainsRune(rawRel, 0) {
+		return "", "", errors.New("browser: user_data_dir must be a relative profile name under .nabd/browse-profiles (absolute paths are not allowed)")
+	}
+	slash := filepath.ToSlash(rawRel)
+	parts := strings.Split(slash, "/")
+	cleanParts := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", errors.New("browser: user_data_dir contains invalid path segment")
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", "", errors.New("browser: user_data_dir segments must not end with '.' or space")
+		}
+		lower := strings.ToLower(seg)
+		switch lower {
+		case ".git", ".nabd", auditDirName, profileDirName, shotDirName:
+			return "", "", fmt.Errorf("browser: user_data_dir cannot contain reserved segment %q", seg)
+		}
+		cleanParts = append(cleanParts, seg)
+	}
+	if len(cleanParts) == 0 || len(cleanParts) > 4 {
+		return "", "", errors.New("browser: user_data_dir depth must be between 1 and 4 segments")
+	}
+	relJoined := strings.Join(cleanParts, "/")
+	relFromWS := filepath.Join(".nabd", profileDirName, filepath.FromSlash(relJoined))
+	if err := ensureNoSymlinksUnderBase(workspace, relFromWS); err != nil {
+		return "", "", err
+	}
+	hostPath := filepath.Join(filepath.Clean(workspace), relFromWS)
+	return relJoined, hostPath, nil
+}
+
+func validateHostProfileDir(dir string) (string, error) {
+	for _, r := range dir {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return "", errors.New("browser: configured UserDataDir contains invalid control characters")
+		}
+	}
+	abs, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return "", fmt.Errorf("browser: resolve configured UserDataDir: %w", err)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(abs), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return "", errors.New("browser: configured UserDataDir cannot reside inside .git")
+		}
+	}
+	if err := ensureNoSymlinksAbs(abs); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+func ensureNoSymlinksUnderBase(baseDir, rel string) error {
+	cleanBase := filepath.Clean(baseDir)
+	if info, err := os.Lstat(cleanBase); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("browser: workspace path cannot be a symlink")
+	}
+	cur := cleanBase
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return fmt.Errorf("browser: inspect profile path %s: %w", seg, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("browser: symlink not allowed in profile path (%s)", seg)
+		}
+	}
+	return nil
+}
+
+func ensureNoSymlinksAbs(absPath string) error {
+	vol := filepath.VolumeName(absPath)
+	rest := strings.TrimPrefix(absPath, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	cur := vol + string(filepath.Separator)
+	if vol == "" {
+		cur = string(filepath.Separator)
+	}
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return fmt.Errorf("browser: inspect configured UserDataDir: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("browser: symlink not allowed in configured UserDataDir (%s)", seg)
+		}
+	}
+	return nil
+}
+
 // Start opens a new guarded session.
 func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
@@ -331,26 +518,24 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	}
 	m.mu.Unlock()
 
-	mode := strings.TrimSpace(req.Mode)
-	if mode == "" {
-		mode = m.cfg.Mode
+	resolved, userDataDir, err := m.ResolveStartRequest(req)
+	if err != nil {
+		return SessionInfo{}, err
 	}
-	if !validMode(mode) {
-		return SessionInfo{}, fmt.Errorf("browser: invalid mode %q (use interactive-approval, read-only or custom)", req.Mode)
-	}
-	profile := strings.TrimSpace(req.Profile)
-	if profile == "" {
-		profile = m.cfg.Profile
-	}
-	if !validProfile(profile) {
-		return SessionInfo{}, fmt.Errorf("browser: invalid profile %q (use ephemeral or persistent)", req.Profile)
-	}
-	userDataDir := strings.TrimSpace(req.UserDataDir)
-	if userDataDir == "" {
-		userDataDir = m.cfg.UserDataDir
-	}
-	if userDataDir != "" && profile != string(nabdbrowse.ProfilePersistent) {
-		return SessionInfo{}, errors.New("browser: user_data_dir requires profile \"persistent\"")
+
+	if resolved.Profile == string(nabdbrowse.ProfilePersistent) && resolved.UserDataDir != "" {
+		wsRoot, rErr := os.OpenRoot(filepath.Clean(m.cfg.Workspace))
+		if rErr != nil {
+			return SessionInfo{}, fmt.Errorf("browser: open workspace root for persistent profile: %w", rErr)
+		}
+		_ = wsRoot.Mkdir(".nabd", 0o700)
+		relProfile := filepath.Join(".nabd", profileDirName, filepath.FromSlash(resolved.UserDataDir))
+		mkErr := wsRoot.MkdirAll(relProfile, 0o700)
+		_ = wsRoot.Close()
+		if mkErr != nil {
+			return SessionInfo{}, fmt.Errorf("browser: create persistent profile directory: %w", mkErr)
+		}
+		_ = os.Chmod(userDataDir, 0o700)
 	}
 
 	if err := m.prepareAudit(); err != nil {
@@ -358,8 +543,8 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	}
 	m.mu.Lock()
 	opts := nabdbrowse.Options{
-		Mode:                nabdbrowse.Mode(mode),
-		ProfileMode:         nabdbrowse.ProfileMode(profile),
+		Mode:                nabdbrowse.Mode(resolved.Mode),
+		ProfileMode:         nabdbrowse.ProfileMode(resolved.Profile),
 		UserDataDir:         userDataDir,
 		AuditDir:            m.auditDir,
 		AuditCheckpointPath: m.auditCkpt,
@@ -688,22 +873,39 @@ func (m *Manager) Screenshot(ctx context.Context, sessionID, intent string) (*Sh
 	if res == nil || len(res.PNG) == 0 {
 		return nil, errors.New("browser returned an empty screenshot")
 	}
-	dir := m.shotDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("browser: create screenshot directory: %w", err)
+	maxBytes, maxPerSess, maxCount, maxTotal := m.shotLimits()
+	if len(res.PNG) > maxBytes {
+		return nil, fmt.Errorf("browser: screenshot size %d bytes exceeds %d-byte limit", len(res.PNG), maxBytes)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("browser: set screenshot directory permissions: %w", err)
+	if int64(len(res.PNG)) > maxTotal {
+		return nil, fmt.Errorf("browser: screenshot size %d bytes exceeds %d-byte total quota", len(res.PNG), maxTotal)
 	}
-	name := fmt.Sprintf("%s-%d-%s.png", safeSegment(h.session.ID()), m.now().UnixNano(), randomHex(4))
-	full := filepath.Join(dir, name)
-	if err := os.WriteFile(full, res.PNG, 0o600); err != nil {
+
+	m.shotMu.Lock()
+	defer m.shotMu.Unlock()
+
+	shotRoot, resolvedDir, err := m.openShotRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = shotRoot.Close() }()
+
+	if err := m.pruneScreenshotsLocked(shotRoot, h.session.ID(), int64(len(res.PNG)), maxPerSess, maxCount, maxTotal); err != nil {
+		return nil, err
+	}
+
+	m.shotSeq++
+	name := fmt.Sprintf("%s-%d-%06d-%s.png", safeSegment(h.session.ID()), m.now().UnixNano(), m.shotSeq, randomHex(4))
+	tmpName := fmt.Sprintf(".tmp-%d-%s", m.shotSeq, randomHex(4))
+	if err := m.writeShotAtomic(shotRoot, tmpName, name, res.PNG); err != nil {
 		return nil, fmt.Errorf("browser: write screenshot: %w", err)
 	}
+
+	full := filepath.Join(resolvedDir, name)
 	sum := sha256.Sum256(res.PNG)
 	display := full
 	if ws := strings.TrimSpace(m.cfg.Workspace); ws != "" {
-		if rel, relErr := filepath.Rel(ws, full); relErr == nil {
+		if rel, relErr := filepath.Rel(ws, full); relErr == nil && filepath.IsLocal(rel) {
 			display = rel
 		}
 	}
@@ -1023,11 +1225,285 @@ func validProfile(profile string) bool {
 	return profile == "ephemeral" || profile == "persistent"
 }
 
-func (m *Manager) shotDir() string {
-	if strings.TrimSpace(m.cfg.ShotDir) != "" {
-		return m.cfg.ShotDir
+func (m *Manager) shotLimits() (maxBytes, maxPerSess, maxCount int, maxTotal int64) {
+	maxBytes = maxScreenshotBytes
+	if m.shotMaxBytes > 0 {
+		maxBytes = m.shotMaxBytes
 	}
-	return filepath.Join(m.cfg.Workspace, ".nabd", shotDirName)
+	maxPerSess = maxScreenshotsPerSession
+	if m.shotMaxPerSess > 0 {
+		maxPerSess = m.shotMaxPerSess
+	}
+	maxCount = maxScreenshotTotalCount
+	if m.shotMaxCount > 0 {
+		maxCount = m.shotMaxCount
+	}
+	maxTotal = maxScreenshotTotalBytes
+	if m.shotMaxTotal > 0 {
+		maxTotal = m.shotMaxTotal
+	}
+	return maxBytes, maxPerSess, maxCount, maxTotal
+}
+
+func (m *Manager) openShotRoot() (*os.Root, string, error) {
+	if custom := strings.TrimSpace(m.cfg.ShotDir); custom != "" {
+		return openValidatedShotDir(m.cfg.Workspace, custom)
+	}
+	ws := strings.TrimSpace(m.cfg.Workspace)
+	if ws == "" {
+		return nil, "", errors.New("browser: workspace is required for screenshot storage")
+	}
+	relDir := filepath.Join(".nabd", shotDirName)
+	if err := ensureNoSymlinksUnderBase(ws, relDir); err != nil {
+		return nil, "", err
+	}
+	cleanWS := filepath.Clean(ws)
+	wsRoot, err := os.OpenRoot(cleanWS)
+	if err != nil {
+		return nil, "", fmt.Errorf("browser: open workspace root for screenshot directory: %w", err)
+	}
+	defer func() { _ = wsRoot.Close() }()
+	if err := wsRoot.Mkdir(".nabd", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, "", fmt.Errorf("browser: create .nabd directory: %w", err)
+	}
+	if err := wsRoot.Mkdir(relDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, "", fmt.Errorf("browser: create screenshot directory: %w", err)
+	}
+	shotRoot, err := wsRoot.OpenRoot(relDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("browser: open screenshot directory: %w", err)
+	}
+	resolvedDir := filepath.Join(cleanWS, relDir)
+	_ = os.Chmod(filepath.Join(cleanWS, ".nabd"), 0o700)
+	if err := os.Chmod(resolvedDir, 0o700); err != nil {
+		_ = shotRoot.Close()
+		return nil, "", fmt.Errorf("browser: set screenshot directory permissions: %w", err)
+	}
+	return shotRoot, resolvedDir, nil
+}
+
+func openValidatedShotDir(workspace, raw string) (*os.Root, string, error) {
+	if !utf8.ValidString(raw) {
+		return nil, "", errors.New("browser: configured ShotDir must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return nil, "", errors.New("browser: configured ShotDir contains invalid control characters")
+		}
+	}
+	target := raw
+	if !filepath.IsAbs(raw) {
+		if strings.ContainsRune(raw, '\\') || strings.Contains(raw, "..") {
+			return nil, "", errors.New("browser: relative ShotDir cannot traverse parent directories")
+		}
+		cleanRel := filepath.Clean(raw)
+		if !filepath.IsLocal(cleanRel) || cleanRel == "." {
+			return nil, "", errors.New("browser: relative ShotDir must stay within workspace")
+		}
+		ws := strings.TrimSpace(workspace)
+		if ws == "" {
+			return nil, "", errors.New("browser: workspace is required for relative ShotDir")
+		}
+		if err := ensureNoSymlinksUnderBase(ws, cleanRel); err != nil {
+			return nil, "", err
+		}
+		target = filepath.Join(filepath.Clean(ws), cleanRel)
+	}
+	abs, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return nil, "", fmt.Errorf("browser: resolve ShotDir: %w", err)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(abs), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return nil, "", errors.New("browser: configured ShotDir cannot reside inside .git")
+		}
+	}
+	if err := ensureNoSymlinksAbs(abs); err != nil {
+		return nil, "", err
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return nil, "", fmt.Errorf("browser: create screenshot directory: %w", err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, "", fmt.Errorf("browser: inspect screenshot directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, "", errors.New("browser: screenshot directory must be a non-symlink directory")
+	}
+	if err := os.Chmod(abs, 0o700); err != nil {
+		return nil, "", fmt.Errorf("browser: set screenshot directory permissions: %w", err)
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, "", fmt.Errorf("browser: open screenshot directory: %w", err)
+	}
+	return root, abs, nil
+}
+
+type shotEntry struct {
+	name    string
+	size    int64
+	modNano int64
+}
+
+func (m *Manager) pruneScreenshotsLocked(root *os.Root, sessionID string, incomingBytes int64, maxPerSess, maxCount int, maxTotal int64) error {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("browser: open screenshot directory handle: %w", err)
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return fmt.Errorf("browser: list screenshot directory: %w", err)
+	}
+	sessPrefix := safeSegment(sessionID) + "-"
+	var shots []shotEntry
+	var sessCount int
+	var totalBytes int64
+	var otherBytes int64
+
+	for _, de := range entries {
+		name := de.Name()
+		info, lerr := root.Lstat(name)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("browser: inspect screenshot entry %s: %w", name, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("browser: unexpected symlink in screenshot directory (%s)", name)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if strings.HasPrefix(name, ".tmp-") {
+			_ = root.Remove(name)
+			continue
+		}
+		sz := info.Size()
+		totalBytes += sz
+		if !strings.HasSuffix(strings.ToLower(name), ".png") {
+			otherBytes += sz
+			continue
+		}
+		if strings.HasPrefix(name, sessPrefix) {
+			sessCount++
+		}
+		shots = append(shots, shotEntry{
+			name:    name,
+			size:    sz,
+			modNano: info.ModTime().UnixNano(),
+		})
+	}
+
+	sort.Slice(shots, func(i, j int) bool {
+		if shots[i].modNano != shots[j].modNano {
+			return shots[i].modNano < shots[j].modNano
+		}
+		return shots[i].name < shots[j].name
+	})
+
+	removed := make([]bool, len(shots))
+	removeAt := func(idx int) error {
+		if err := root.Remove(shots[idx].name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("browser: prune old screenshot %s: %w", shots[idx].name, err)
+		}
+		removed[idx] = true
+		totalBytes -= shots[idx].size
+		if strings.HasPrefix(shots[idx].name, sessPrefix) {
+			sessCount--
+		}
+		return nil
+	}
+
+	// Enforce per-session cap first (oldest for this session evicted first).
+	for i := range shots {
+		if sessCount < maxPerSess {
+			break
+		}
+		if strings.HasPrefix(shots[i].name, sessPrefix) {
+			if err := removeAt(i); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Enforce total count and total byte quota across all retained screenshots.
+	remainingCount := 0
+	for i := range shots {
+		if !removed[i] {
+			remainingCount++
+		}
+	}
+	for i := range shots {
+		if remainingCount+1 <= maxCount && totalBytes+incomingBytes <= maxTotal {
+			break
+		}
+		if removed[i] {
+			continue
+		}
+		if err := removeAt(i); err != nil {
+			return err
+		}
+		remainingCount--
+	}
+
+	if remainingCount+1 > maxCount {
+		return fmt.Errorf("browser: screenshot count quota (%d) exhausted", maxCount)
+	}
+	if otherBytes+incomingBytes > maxTotal || totalBytes+incomingBytes > maxTotal {
+		return fmt.Errorf("browser: screenshot storage quota (%d bytes) exhausted", maxTotal)
+	}
+	return nil
+}
+
+func (m *Manager) writeShotAtomic(root *os.Root, tmpName, finalName string, data []byte) error {
+	committed := false
+	defer func() {
+		if !committed {
+			_ = root.Remove(tmpName)
+		}
+	}()
+
+	if m.writeShotHook != nil {
+		if err := m.writeShotHook(root, tmpName, data); err != nil {
+			return err
+		}
+	} else {
+		f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = f.Close()
+			}
+		}()
+		n, werr := f.Write(data)
+		if werr != nil {
+			return werr
+		}
+		if n != len(data) {
+			return errors.New("short screenshot write")
+		}
+		if serr := f.Sync(); serr != nil {
+			return serr
+		}
+		if cerr := f.Close(); cerr != nil {
+			closed = true
+			return cerr
+		}
+		closed = true
+	}
+
+	if err := root.Rename(tmpName, finalName); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (m *Manager) now() time.Time {

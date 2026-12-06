@@ -63,7 +63,7 @@ func main() {
 }
 
 func isMCPDeniedTool(reg *tools.Registry, name string) bool {
-	if reg.RequiresApproval(name) {
+	if reg.ApprovalClass(name) != tools.ToolClassReadOnly {
 		return true
 	}
 	// Workspace memory tools are excluded from MCP by default because MCP clients

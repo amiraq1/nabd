@@ -221,6 +221,10 @@ func initialModel(reg *tools.Registry, client llm.Client, autoMode ...AutoApprov
 }
 
 func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, autoMode ...AutoApproveMode) uiModel {
+	return initialModelWithOptions(reg, client, lang, projectScanTimeout, autoMode...)
+}
+
+func initialModelWithOptions(reg *tools.Registry, client llm.Client, lang uiLang, scanTimeout time.Duration, autoMode ...AutoApproveMode) uiModel {
 	if _, ok := uiCatalog[lang]; !ok {
 		lang = langEN
 	}
@@ -273,7 +277,7 @@ func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, a
 	} else if cwd, err := os.Getwd(); err == nil && cwd != "" {
 		workspace = cwd
 	}
-	projectCtx := loadProjectContext(context.Background(), projectWorkspace)
+	projectCtx := loadProjectContextWithTimeout(context.Background(), projectWorkspace, scanTimeout)
 	pal := slashPalette{lang: lang}
 	pal.setProjectCommands(projectCtx.CommandDefs())
 
@@ -314,7 +318,7 @@ func initialModelWithLang(reg *tools.Registry, client llm.Client, lang uiLang, a
 	if mode == AutoApproveAll {
 		initialMsgs = append(initialMsgs, Message{
 			Role:    "local",
-			Content: trf(lang, msgWarnAutoAllStartup, AutoApproveEnv),
+			Content: trf(lang, msgWarnAutoAllStartup, AutoApproveEnv, protectedToolsSummary(reg, lang)),
 		})
 	}
 	if projectCtx.ConfigError != "" {
@@ -461,7 +465,7 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if key == "y" || key == "yes" {
 				m.autoApprove = pending
 				m.status = m.tf(msgStatusAutoApproval, string(pending))
-				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarningLang(pending, m.activeLang())})
+				m.messages = append(m.messages, Message{Role: "local", Content: autoApproveAllWarningLang(m.registry, pending, m.activeLang())})
 			} else {
 				m.status = m.t(msgStatusAutoUnchanged)
 				m.messages = append(m.messages, Message{Role: "local", Content: m.tf(msgAutoCancelledNotice, string(m.autoApprove))})
@@ -1628,7 +1632,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	if arg == "" {
 		content := m.tf(msgAutoUsage, m.autoApprove)
 		content += "\n" + m.t(msgAutoReadOnlyNote)
-		content += "\n" + m.t(msgAutoManualAlwaysNote)
+		content += "\n" + m.tf(msgAutoManualAlwaysNote, protectedToolsSummary(m.registry, m.activeLang()))
 		content += "\n" + m.t(msgAutoBatchFrozenNote)
 		if m.autoApprove == AutoApproveAll {
 			content += "\n" + m.t(msgAutoAllActiveWarn)
@@ -1662,7 +1666,7 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 		m.status = m.t(msgStatusConfirmAutoAll)
 		m.messages = append(m.messages, Message{
 			Role:    "local",
-			Content: m.t(msgAutoConfirmPrompt),
+			Content: m.tf(msgAutoConfirmPrompt, protectedToolsSummary(m.registry, m.activeLang())),
 		})
 		m.refresh()
 		return *m, nil
@@ -1674,10 +1678,46 @@ func (m *uiModel) handleAutoCommand(arg string) (tea.Model, tea.Cmd) {
 	return *m, nil
 }
 
+// protectedToolsSummary formats all manually-approved and host-gated tools from
+// the authoritative Registry.ApprovalClass source for startup and /auto warnings.
+func protectedToolsSummary(reg *tools.Registry, lang uiLang) string {
+	manual := reg.ToolNamesByClass(tools.ToolClassManualApproval)
+	hostGated := reg.ToolNamesByClass(tools.ToolClassHostGated)
+
+	var extras []string
+	for _, name := range manual {
+		if name == "go_verify" || name == "mcp_call" {
+			continue
+		}
+		extras = append(extras, name)
+	}
+
+	var out string
+	if lang == langAR {
+		out = "go_verify وmcp_call"
+		if len(extras) > 0 {
+			out += " (إلى جانب " + strings.Join(extras, "، ") + ")"
+		}
+		if len(hostGated) > 0 {
+			out += "؛ وتأكيد بوابة المضيف الخارجي لـ: " + strings.Join(hostGated, "، ")
+		}
+		return out
+	}
+
+	out = "go_verify and mcp_call"
+	if len(extras) > 0 {
+		out += " (plus " + strings.Join(extras, ", ") + ")"
+	}
+	if len(hostGated) > 0 {
+		out += "; host-gated out-of-band confirmation: " + strings.Join(hostGated, ", ")
+	}
+	return out
+}
+
 // autoApproveAllWarningLang is the single ALL-mode warning shared by the startup
 // path and the interactive confirmation, so the two cannot drift apart.
-func autoApproveAllWarningLang(mode AutoApproveMode, lang uiLang) string {
-	return trf(lang, msgAutoAllSetWarning, mode)
+func autoApproveAllWarningLang(reg *tools.Registry, mode AutoApproveMode, lang uiLang) string {
+	return trf(lang, msgAutoAllSetWarning, mode, protectedToolsSummary(reg, lang))
 }
 
 func (m *uiModel) finishCopy() {
@@ -1933,9 +1973,16 @@ func (m *uiModel) formatTools() string {
 		}
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
-		approvalStr := tr(lang, msgToolsApprovalRequired)
-		if !m.registry.RequiresApproval(name) {
+		var approvalStr string
+		switch m.registry.ApprovalClass(name) {
+		case tools.ToolClassReadOnly:
 			approvalStr = tr(lang, msgToolsReadOnly)
+		case tools.ToolClassHostGated:
+			approvalStr = tr(lang, msgToolsHostGated)
+		case tools.ToolClassManualApproval:
+			approvalStr = tr(lang, msgToolsManualApproval)
+		default:
+			approvalStr = tr(lang, msgToolsApprovalRequired)
 		}
 		fmt.Fprintf(&b, "• %s [%s]\n  %s", name, approvalStr, desc)
 		if i < len(tList)-1 {
@@ -2071,7 +2118,12 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "setup":
-			os.Exit(RunSetup(os.Stdin, os.Stdout, os.Stderr, defaultConfigDir(), os.Args[2:]))
+			cfgDir, err := defaultConfigDir()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+				os.Exit(2)
+			}
+			os.Exit(RunSetup(os.Stdin, os.Stdout, os.Stderr, cfgDir, os.Args[2:]))
 		case "--version", "-version", "version":
 			os.Exit(printVersion(os.Stdout))
 		}
@@ -2124,7 +2176,12 @@ func main() {
 	if err := reg.EnableExecution(context.Background()); err != nil {
 		disableUnsandboxedTools(reg)
 	}
-	cfg, keySource, err := LoadEffectiveConfig(defaultConfigDir())
+	cfgDir, err := defaultConfigDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+		os.Exit(2)
+	}
+	cfg, keySource, err := LoadEffectiveConfig(cfgDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
 		os.Exit(2)

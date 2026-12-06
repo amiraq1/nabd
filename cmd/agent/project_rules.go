@@ -208,6 +208,13 @@ func summarizeProjectFileError(target string, err error) string {
 }
 
 func loadProjectContext(ctx context.Context, workspaceRoot string) projectContextSnapshot {
+	return loadProjectContextWithTimeout(ctx, workspaceRoot, projectScanTimeout)
+}
+
+func loadProjectContextWithTimeout(ctx context.Context, workspaceRoot string, timeout time.Duration) projectContextSnapshot {
+	if timeout <= 0 {
+		timeout = projectScanTimeout
+	}
 	disabled, err := LoadProjectRulesDisabledFromEnv()
 	if err != nil {
 		msg := sanitizeForDisplay(err.Error())
@@ -224,7 +231,7 @@ func loadProjectContext(ctx context.Context, workspaceRoot string) projectContex
 		return projectContextSnapshot{}
 	}
 
-	scanCtx, cancel := context.WithTimeout(ctx, projectScanTimeout)
+	scanCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	root, err := os.OpenRoot(workspaceRoot)
@@ -362,6 +369,10 @@ func loadProjectContext(ctx context.Context, workspaceRoot string) projectContex
 	if scanErr != nil {
 		if !errors.Is(scanErr, os.ErrNotExist) {
 			snap.CommandsError = summarizeProjectFileError(".nabd/commands", scanErr)
+			if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+				snap.CommandsIncomplete = true
+				addSkip("scan timeout reached")
+			}
 		}
 	}
 	if incomplete {

@@ -269,20 +269,11 @@ type webSearchArgs struct {
 	MaxResults *int   `json:"max_results"`
 }
 
+// decodeStrictJSONObject is the historical name used by browse_* tools; it now
+// shares the approval-grade decoder with every other tool, so duplicate keys,
+// unknown fields and trailing tokens are rejected consistently.
 func decodeStrictJSONObject(raw json.RawMessage, dst any) error {
-	if len(raw) > maxApprovalJSONBytes {
-		return fmt.Errorf("arguments exceed %d-byte limit", maxApprovalJSONBytes)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return errors.New("unexpected trailing JSON data")
-	}
-	return nil
+	return decodeStrictApprovalArgs(raw, dst)
 }
 
 const maxApprovalJSONBytes = 16 << 10

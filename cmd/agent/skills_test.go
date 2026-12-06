@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/amiraq1/nabd/internal/llm"
@@ -75,7 +76,7 @@ func TestProjectSkillsDiscoveryOrderingAndBounds(t *testing.T) {
 		name := fmt.Sprintf("skill-%02d", i)
 		writeSkillFile(t, dirCap, name, fmt.Sprintf("---\nname: %s\ndescription: Skill %02d\n---\nBody %02d", name, i, i))
 	}
-	mCap := newProjectTestModel(t, dirCap, &mockClient{})
+	mCap := newProjectTestModelWithTimeout(t, dirCap, &mockClient{}, 15*time.Second)
 	if len(mCap.projectCtx.Skills) != projectSkillMaxCount {
 		t.Fatalf("expected %d skills, got %d", projectSkillMaxCount, len(mCap.projectCtx.Skills))
 	}
@@ -96,7 +97,7 @@ func TestProjectSkillsDiscoveryOrderingAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	mHuge := newProjectTestModel(t, dirHuge, &mockClient{})
+	mHuge := newProjectTestModelWithTimeout(t, dirHuge, &mockClient{}, 15*time.Second)
 	if !mHuge.projectCtx.SkillsIncomplete {
 		t.Fatalf("expected SkillsIncomplete on >%d entries", projectSkillMaxDirEntries)
 	}
@@ -599,5 +600,38 @@ func TestProjectSkillsDoNotAlterInitialPrefix(t *testing.T) {
 		if req1.Messages[i].Role != req2.Messages[i].Role || req1.Messages[i].Content != req2.Messages[i].Content {
 			t.Fatalf("initial request message[%d] changed when skills exist: %+v vs %+v", i, req1.Messages[i], req2.Messages[i])
 		}
+	}
+}
+
+func TestProjectSkillsScanTimeoutIsObservableAndMarksIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("skill-%02d", i)
+		writeSkillFile(t, dir, name, fmt.Sprintf("---\nname: %s\ndescription: Skill %02d\n---\nBody %02d", name, i, i))
+	}
+	writeProjectFile(t, filepath.Join(dir, ".nabd", "commands", "cmd1.md"), []byte("Run command 1"))
+
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	snap := loadProjectContextWithTimeout(expiredCtx, dir, time.Second)
+	if !snap.SkillsIncomplete {
+		t.Fatalf("expected SkillsIncomplete=true when scan deadline expires, got %+v", snap)
+	}
+	if snap.SkillsError == "" {
+		t.Fatalf("expected SkillsError when scan deadline expires, got empty")
+	}
+	var sawSkillTimeout bool
+	for _, reason := range snap.SkillsSkipReasons {
+		if reason == "scan timeout reached" {
+			sawSkillTimeout = true
+			break
+		}
+	}
+	if !sawSkillTimeout {
+		t.Fatalf("expected 'scan timeout reached' in SkillsSkipReasons, got %+v", snap.SkillsSkipReasons)
+	}
+	if !snap.CommandsIncomplete || snap.CommandsError == "" {
+		t.Fatalf("expected CommandsIncomplete and CommandsError on expired scan deadline, got %+v", snap)
 	}
 }

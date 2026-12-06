@@ -8,10 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
-	"io"
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/amiraq1/nabd/internal/memory"
 )
 
 // ApprovalState binds an approval decision to the file bytes the user saw.
@@ -40,6 +41,12 @@ func (r *Registry) PreviewApproval(name string, rawArgs json.RawMessage) (Approv
 	case "create_file":
 		return r.previewCreateApproval(rawArgs)
 	default:
+		// Non-file tools render their raw arguments. Validating first means the
+		// bytes shown for review are the same strict object the executor will
+		// decode; a malformed payload is refused before it is displayed.
+		if err := validateApprovalArgs(name, rawArgs); err != nil {
+			return ApprovalPreview{}, err
+		}
 		return ApprovalPreview{Display: string(rawArgs)}, nil
 	}
 }
@@ -124,12 +131,80 @@ type editParams struct {
 	NewText string `json:"new_text"`
 }
 
+// decodeStrictApprovalArgs is the single decoder for every assistant-controlled
+// tool argument object. It applies the same rules as workspace memory: valid
+// UTF-8, a JSON object, no duplicate keys at any level, no unknown fields and no
+// trailing tokens. Because the approval preview and the executor both call it,
+// the bytes a human reviews are exactly the bytes that are acted on.
+func decodeStrictApprovalArgs(raw json.RawMessage, dst any) error {
+	if len(raw) > maxApprovalJSONBytes {
+		return fmt.Errorf("arguments exceed %d-byte limit", maxApprovalJSONBytes)
+	}
+	return memory.DecodeStrictJSONObject(raw, dst)
+}
+
+// goVerifyArgs and mcpCallArgs are the strict argument objects of the two
+// execution tools. They mirror the inline structs their executors decode, so a
+// preview, a token and a run all agree on the accepted shape.
+type goVerifyArgs struct {
+	Pkg string `json:"pkg"`
+}
+
+type mcpCallArgs struct {
+	Command   string                 `json:"command"`
+	Tool      string                 `json:"tool"`
+	Arguments map[string]interface{} `json:"arguments"`
+}
+
+// browserStartArgs mirrors the object CanonicalBrowserStart decodes.
+type browserStartArgs struct {
+	Mode        string `json:"mode"`
+	Profile     string `json:"profile"`
+	UserDataDir string `json:"user_data_dir"`
+}
+
+// approvalArgShapes enumerates the argument objects of every tool that can
+// receive an approval token. Tools without an entry (undo, browser_* which are
+// host-gated) never take a pre-issued token.
+func approvalArgShapes() map[string]func() any {
+	return map[string]func() any{
+		"create_file":   func() any { return &createParams{} },
+		"edit_file":     func() any { return &editParams{} },
+		"go_verify":     func() any { return &goVerifyArgs{} },
+		"mcp_call":      func() any { return &mcpCallArgs{} },
+		"web_search":    func() any { return &webSearchArgs{} },
+		"web_fetch":     func() any { return &webFetchArgs{} },
+		"memory_save":   func() any { return &memory.SaveInput{} },
+		"browser_start": func() any { return &browserStartArgs{} },
+	}
+}
+
+// validateApprovalArgs decodes the raw arguments with the strict decoder for the
+// named tool and discards the result. It exists so the preview and the token
+// issuer accept exactly the byte sequence the executor will decode.
+func validateApprovalArgs(name string, rawArgs json.RawMessage) error {
+	shapes := approvalArgShapes()
+	newDst, ok := shapes[name]
+	if !ok {
+		return nil
+	}
+	if err := decodeStrictApprovalArgs(rawArgs, newDst()); err != nil {
+		return fmt.Errorf("invalid %s arguments: %w", name, err)
+	}
+	return nil
+}
+
+// parseEditParams decodes edit_file arguments with the same strict rules as
+// every other approval-bound tool: invalid UTF-8, duplicate keys, unknown
+// fields and trailing tokens are all rejected, so preview and execution cannot
+// disagree about the reviewable input.
 func parseEditParams(rawArgs json.RawMessage) (editParams, error) {
 	var p editParams
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return p, fmt.Errorf("invalid arguments: %w", err)
-		}
+	if len(bytes.TrimSpace(rawArgs)) == 0 {
+		return p, fmt.Errorf("invalid arguments: empty")
+	}
+	if err := decodeStrictApprovalArgs(rawArgs, &p); err != nil {
+		return p, fmt.Errorf("invalid arguments: %w", err)
 	}
 	if p.OldText == "" {
 		return p, fmt.Errorf("old_text cannot be empty")
@@ -147,13 +222,8 @@ func parseCreateParams(rawArgs json.RawMessage) (createParams, error) {
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		return p, fmt.Errorf("invalid arguments: empty")
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawArgs))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
+	if err := decodeStrictApprovalArgs(rawArgs, &p); err != nil {
 		return p, fmt.Errorf("invalid arguments: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return p, fmt.Errorf("invalid arguments: unexpected trailing data")
 	}
 	if p.Content == nil {
 		return p, fmt.Errorf("content is required")

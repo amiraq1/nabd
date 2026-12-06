@@ -647,7 +647,7 @@ func wrapClustersByWidth(clusters []styledCluster, maxWidth int) [][]styledClust
 
 	appendWordHardWrapped := func(word []styledCluster) {
 		for _, c := range word {
-			if curW > 0 && curW+c.width > maxWidth {
+			if c.width > 0 && curW > 0 && curW+c.width > maxWidth {
 				flushLine()
 			}
 			cur = append(cur, c)
@@ -1053,6 +1053,9 @@ func formatVisualClusters(clusters []styledCluster) string {
 // so the width target yields to cluster integrity in exactly this case. Every
 // other line stays <= avail.
 func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
+	if avail <= 0 {
+		avail = 1
+	}
 	var normalizedSpans []styledSpan
 	for i, sp := range spans {
 		if strings.ContainsRune(sp.text, '\t') {
@@ -1135,6 +1138,9 @@ func expandDisplayTabs(s string) string {
 // Lines are <= avail except for the single indivisible wide cluster described on
 // renderArabicParagraphSpans.
 func renderArabicStyledText(sanitized string, style lipgloss.Style, hasStyle bool, avail int) []string {
+	if avail <= 0 {
+		avail = 1
+	}
 	sanitized = expandDisplayTabs(sanitized)
 	var sgr string
 	if hasStyle {

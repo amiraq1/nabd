@@ -233,6 +233,8 @@ const (
 	msgToolsNone              uiMsgKey = "tools_cmd.none"
 	msgToolsTitle             uiMsgKey = "tools_cmd.title"
 	msgToolsApprovalRequired  uiMsgKey = "tools_cmd.approval_required"
+	msgToolsManualApproval    uiMsgKey = "tools_cmd.manual_approval"
+	msgToolsHostGated         uiMsgKey = "tools_cmd.host_gated"
 	msgToolsReadOnly          uiMsgKey = "tools_cmd.read_only"
 	msgToolsREAActive         uiMsgKey = "tools_cmd.rea_active"
 
@@ -486,6 +488,8 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgToolsNone:              "No tools registered.",
 		msgToolsTitle:             "=== Registered Tools ===",
 		msgToolsApprovalRequired:  "approval required",
+		msgToolsManualApproval:    "manual approval required (always prompted)",
+		msgToolsHostGated:         "host-gated approval (out-of-band confirmation)",
 		msgToolsReadOnly:          "read-only (no approval)",
 		msgToolsREAActive:         "• REA Reverse Engineering tools are active via mcp_call(command: \"rea\", tool: \"<name>\")",
 
@@ -493,7 +497,7 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgSessionClearedASCII:     "--- Session cleared ---",
 		msgClearRulesRemain:        "Conversation cleared. Active project rules remain: %s (%d bytes, lower priority, untrusted repo content).",
 		msgOperationCancelled:      "Operation cancelled.",
-		msgWarnAutoAllStartup:      "⚠️ WARNING: Auto-approve mode is ALL. Set by %s. Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. go_verify and mcp_call (and web_search, web_fetch, memory_save) still require a manual approval on every call.",
+		msgWarnAutoAllStartup:      "⚠️ WARNING: Auto-approve mode is ALL. Set by %s. Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. Protected tools (%s) still require manual human approval on every call.",
 		msgProjectRulesConfigError: "Project rules configuration error (failing closed): %s",
 		msgProjectRulesLoaded:      "Loaded project rules from %s (%d bytes, lower priority, untrusted repo content). Use /status for details or %s=1 to disable.",
 		msgProjectRulesRejected:    "Project rules rejected: %s",
@@ -504,14 +508,14 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgProjectCmdNotice:        "Project command /%s (source: %s; untrusted repository template)",
 		msgAutoUsage:               "Auto-approval mode: %s\nUsage: /auto off | readonly | all",
 		msgAutoReadOnlyNote:        "readonly: output of read-only tools is disclosed automatically whenever the advisory secret heuristic finds nothing. That heuristic is not comprehensive, so a clean result does not prove the output has no secrets.",
-		msgAutoManualAlwaysNote:    "go_verify and mcp_call (as well as web_search, web_fetch, and memory_save) always require a manual execution approval, in every mode including all.",
+		msgAutoManualAlwaysNote:    "Always manually approved in every mode including all: %s.",
 		msgAutoBatchFrozenNote:     "Changing mode never authorizes tool calls that were already requested: a batch keeps the mode it was queued under.",
 		msgAutoAllActiveWarn:       "⚠️ WARNING: In 'all' mode, tool approvals and disclosures are bypassed. Tool outputs and potential credentials may be sent to the model provider.",
 		msgAutoError:               "Error: %v",
 		msgAutoCannotChangePending: "Cannot change auto-approval mode while a tool approval or disclosure is pending. Please approve or reject the pending action first.",
-		msgAutoConfirmPrompt:       "Enable auto-approval ALL for this session? This bypasses tool execution approvals (except go_verify and mcp_call, plus web_search, web_fetch, and memory_save) and output disclosure review.\nPress y to enable; Esc, Enter or any other key cancels and keeps the current mode.",
+		msgAutoConfirmPrompt:       "Enable auto-approval ALL for this session? This bypasses tool execution approvals (except %s) and output disclosure review.\nPress y to enable; Esc, Enter or any other key cancels and keeps the current mode.",
 		msgAutoSetTo:               "Auto-approval mode set to: %s",
-		msgAutoAllSetWarning:       "Auto-approval mode set to: %s\n⚠️ WARNING: Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. go_verify and mcp_call (plus web_search, web_fetch, and memory_save) still require a manual approval on every call.",
+		msgAutoAllSetWarning:       "Auto-approval mode set to: %s\n⚠️ WARNING: Tool execution approvals and output disclosures will be approved automatically for this session. Tool output and potential credentials may be sent to the model provider without manual review. Protected tools (%s) still require manual human approval on every call.",
 		msgAutoCancelledNotice:     "Auto-approval request cancelled; mode remains %s.",
 		msgCompactBusy:             "Cannot compact while an operation or approval is in progress.",
 		msgCompactResult:           "Compacted %d tool outputs (~%s reduced in session buffer). HeapAlloc: %.1f MiB.",
@@ -733,6 +737,8 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgToolsNone:              "لا توجد أدوات مسجّلة.",
 		msgToolsTitle:             "=== الأدوات المسجّلة ===",
 		msgToolsApprovalRequired:  "يتطلب موافقة",
+		msgToolsManualApproval:    "يتطلب موافقة يدوية إلزامية (تُطلب كل مرة)",
+		msgToolsHostGated:         "موافقة بوابة المضيف (تأكيد خارجي إلزامي)",
 		msgToolsReadOnly:          "للقراءة فقط (دون موافقة)",
 		msgToolsREAActive:         "• أدوات الهندسة العكسية REA نشطة عبر mcp_call(command: \"rea\", tool: \"<name>\")",
 
@@ -740,7 +746,7 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgSessionClearedASCII:     "--- تم مسح الجلسة ---",
 		msgClearRulesRemain:        "تم مسح المحادثة. تبقى قواعد المشروع النشطة: %s (%d بايت، أولوية أدنى، محتوى مستودع غير موثوق).",
 		msgOperationCancelled:      "تم إلغاء العملية.",
-		msgWarnAutoAllStartup:      "⚠️ تحذير: وضع الموافقة التلقائية هو ALL (مضبوط عبر %s). ستُعتمد موافقات تنفيذ الأدوات وإفشاء المخرجات تلقائياً لهذه الجلسة، وقد تُرسل مخرجات الأدوات وبيانات اعتماد محتملة إلى مزوّد النموذج دون مراجعة يدوية. تبقى go_verify وmcp_call (وweb_search وweb_fetch وmemory_save) بحاجة لموافقة يدوية عند كل استدعاء.",
+		msgWarnAutoAllStartup:      "⚠️ تحذير: وضع الموافقة التلقائية هو ALL (مضبوط عبر %s). ستُعتمد موافقات تنفيذ الأدوات وإفشاء المخرجات تلقائياً لهذه الجلسة، وقد تُرسل مخرجات الأدوات وبيانات اعتماد محتملة إلى مزوّد النموذج دون مراجعة يدوية. تبقى الأدوات المحمية (%s) بحاجة لموافقة بشرية يدوية عند كل استدعاء.",
 		msgProjectRulesConfigError: "خطأ إعداد قواعد المشروع (إغلاق آمن): %s",
 		msgProjectRulesLoaded:      "تم تحميل قواعد المشروع من %s (%d بايت، أولوية أدنى، محتوى مستودع غير موثوق). استخدم /status للتفاصيل أو %s=1 للتعطيل.",
 		msgProjectRulesRejected:    "تم رفض قواعد المشروع: %s",
@@ -751,14 +757,14 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 		msgProjectCmdNotice:        "أمر المشروع /%s (المصدر: %s؛ قالب مستودع غير موثوق)",
 		msgAutoUsage:               "وضع الموافقة التلقائية: %s\nالاستخدام: /auto off | readonly | all",
 		msgAutoReadOnlyNote:        "readonly: يُفشى ناتج أدوات القراءة فقط تلقائياً عندما لا يجد الكشف الإرشادي للأسرار شيئاً. هذا الكشف غير شامل، لذا النتيجة النظيفة لا تثبت خلو الناتج من الأسرار.",
-		msgAutoManualAlwaysNote:    "تتطلب go_verify وmcp_call (وكذلك web_search وweb_fetch وmemory_save) موافقة تنفيذ يدوية دائماً، في كل الأوضاع بما فيها all.",
+		msgAutoManualAlwaysNote:    "تتطلب موافقة يدوية دائماً في كل الأوضاع بما فيها all: %s.",
 		msgAutoBatchFrozenNote:     "تغيير الوضع لا يجيز أبداً استدعاءات أدوات طُلبت مسبقاً: تحتفظ الدفعة بالوضع الذي أُدرجت تحته.",
 		msgAutoAllActiveWarn:       "⚠️ تحذير: في وضع 'all' تُتجاوز موافقات الأدوات ومراجعة الإفشاء. قد تُرسل مخرجات الأدوات وبيانات اعتماد محتملة إلى مزوّد النموذج.",
 		msgAutoError:               "خطأ: %v",
 		msgAutoCannotChangePending: "لا يمكن تغيير وضع الموافقة التلقائية أثناء انتظار موافقة أداة أو إفشاء ناتج. يُرجى اعتماد الإجراء المعلّق أو رفضه أولاً.",
-		msgAutoConfirmPrompt:       "هل تريد تفعيل الموافقة التلقائية ALL لهذه الجلسة؟ يتجاوز هذا موافقات تنفيذ الأدوات (باستثناء go_verify وmcp_call وweb_search وweb_fetch وmemory_save) ومراجعة إفشاء المخرجات.\nاضغط y للتفعيل؛ Esc أو Enter أو أي مفتاح آخر يلغي ويبقي الوضع الحالي.",
+		msgAutoConfirmPrompt:       "هل تريد تفعيل الموافقة التلقائية ALL لهذه الجلسة؟ يتجاوز هذا موافقات تنفيذ الأدوات (باستثناء %s) ومراجعة إفشاء المخرجات.\nاضغط y للتفعيل؛ Esc أو Enter أو أي مفتاح آخر يلغي ويبقي الوضع الحالي.",
 		msgAutoSetTo:               "تم ضبط وضع الموافقة التلقائية على: %s",
-		msgAutoAllSetWarning:       "تم ضبط وضع الموافقة التلقائية على: %s\n⚠️ تحذير: ستُعتمد موافقات تنفيذ الأدوات وإفشاء المخرجات تلقائياً لهذه الجلسة، وقد تُرسل مخرجات الأدوات وبيانات اعتماد محتملة إلى مزوّد النموذج دون مراجعة يدوية. تبقى go_verify وmcp_call (وweb_search وweb_fetch وmemory_save) بحاجة لموافقة يدوية عند كل استدعاء.",
+		msgAutoAllSetWarning:       "تم ضبط وضع الموافقة التلقائية على: %s\n⚠️ تحذير: ستُعتمد موافقات تنفيذ الأدوات وإفشاء المخرجات تلقائياً لهذه الجلسة، وقد تُرسل مخرجات الأدوات وبيانات اعتماد محتملة إلى مزوّد النموذج دون مراجعة يدوية. تبقى الأدوات المحمية (%s) بحاجة لموافقة بشرية يدوية عند كل استدعاء.",
 		msgAutoCancelledNotice:     "أُلغي طلب الموافقة التلقائية؛ يبقى الوضع %s.",
 		msgCompactBusy:             "لا يمكن الضغط أثناء تنفيذ عملية أو انتظار موافقة.",
 		msgCompactResult:           "تم ضغط %d مخرجات أدوات (~%s تم تقليصها في مخزن الجلسة). HeapAlloc: %.1f MiB.",

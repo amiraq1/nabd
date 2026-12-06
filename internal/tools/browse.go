@@ -9,6 +9,7 @@ import (
 
 	nabdbrowse "github.com/amiraq1/nabd-browse"
 	"github.com/amiraq1/nabd/internal/browser"
+	"github.com/amiraq1/nabd/internal/memory"
 )
 
 const (
@@ -51,22 +52,56 @@ func (r *Registry) IsBrowseEnabled() bool {
 	return r != nil && r.browse != nil
 }
 
+// CanonicalBrowserStart validates, normalizes, and hashes browser_start arguments
+// so the approval preview, approval token, and execution all bind to the exact
+// same normalized mode, profile, and confined profile directory.
+func (r *Registry) CanonicalBrowserStart(rawArgs json.RawMessage) (browser.StartRequest, string, string, error) {
+	if r == nil || r.browse == nil {
+		return browser.StartRequest{}, "", "", errors.New("browser tools are not enabled")
+	}
+	var p browserStartArgs
+	if err := memory.DecodeStrictJSONObject(rawArgs, &p); err != nil {
+		return browser.StartRequest{}, "", "", fmt.Errorf("invalid browser_start arguments: %w", err)
+	}
+	canon, resolvedDir, err := r.browse.ResolveStartRequest(browser.StartRequest{
+		Mode:        p.Mode,
+		Profile:     p.Profile,
+		UserDataDir: p.UserDataDir,
+	})
+	if err != nil {
+		return browser.StartRequest{}, "", "", err
+	}
+	payload, err := json.Marshal(struct {
+		Version     int    `json:"v"`
+		Mode        string `json:"mode"`
+		Profile     string `json:"profile"`
+		UserDataDir string `json:"user_data_dir"`
+		ResolvedDir string `json:"resolved_dir"`
+	}{
+		Version:     1,
+		Mode:        canon.Mode,
+		Profile:     canon.Profile,
+		UserDataDir: canon.UserDataDir,
+		ResolvedDir: resolvedDir,
+	})
+	if err != nil {
+		return browser.StartRequest{}, "", "", err
+	}
+	return canon, resolvedDir, "browserstart:sha256:" + hashBytes(payload), nil
+}
+
 func (r *Registry) registerBrowseTools() {
 	specs := map[string]ToolSpec{
 		"browser_start": {
 			Name:        "browser_start",
 			Description: "Start a guarded headless browser session and return session_id. Requires human approval. " + browseContract,
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"mode":{"type":"string","enum":["interactive-approval","read-only","custom"],"description":"Safety mode (default interactive-approval)."},"profile":{"type":"string","enum":["ephemeral","persistent"],"description":"Profile lifecycle mode (default ephemeral)."},"user_data_dir":{"type":"string","description":"Explicit directory when profile is persistent."}},"required":[],"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"mode":{"type":"string","enum":["interactive-approval","read-only","custom"],"description":"Safety mode (default interactive-approval)."},"profile":{"type":"string","enum":["ephemeral","persistent"],"description":"Profile lifecycle mode (default ephemeral)."},"user_data_dir":{"type":"string","description":"Relative profile name under .nabd/browse-profiles when profile is persistent (no '..' or absolute paths)."}},"required":[],"additionalProperties":false}`),
 			Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-				var p struct {
-					Mode        string `json:"mode"`
-					Profile     string `json:"profile"`
-					UserDataDir string `json:"user_data_dir"`
+				canon, _, _, err := r.CanonicalBrowserStart(args)
+				if err != nil {
+					return "", err
 				}
-				if err := decodeStrictJSONObject(args, &p); err != nil {
-					return "", fmt.Errorf("invalid browser_start arguments: %w", err)
-				}
-				info, err := r.browse.Start(ctx, browser.StartRequest{Mode: p.Mode, Profile: p.Profile, UserDataDir: p.UserDataDir})
+				info, err := r.browse.Start(ctx, canon)
 				if err != nil {
 					return "", browseErr(err)
 				}
