@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"unsafe"
 
@@ -165,11 +164,18 @@ func TestWindowsPolicyEnforcement(t *testing.T) {
 		if err := os.WriteFile(p1, []byte("sk-hl"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if err := HardenPrivateFile(p1); err != nil {
+			t.Fatalf("harden file: %v", err)
+		}
+		policy := OpenPolicy{MaxBytes: 4096, StrictPrivateMode: true}
+		if _, _, err := ReadFileNoFollow(p1, policy); err != nil {
+			t.Fatalf("single-link private file rejected: %v", err)
+		}
 		if err := os.Link(p1, p2); err != nil {
 			t.Skipf("hard link unsupported: %v", err)
 		}
-		if _, _, err := ReadFileNoFollow(p1, OpenPolicy{MaxBytes: 4096, StrictPrivateMode: true}); !errors.Is(err, ErrPermission) || !strings.Contains(err.Error(), "multiply-linked") {
-			t.Fatalf("expected multiply-linked ErrPermission, got %v", err)
+		if _, _, err := ReadFileNoFollow(p1, policy); !errors.Is(err, ErrPermission) {
+			t.Fatalf("expected ErrPermission for multiply-linked file, got %v", err)
 		}
 	})
 
