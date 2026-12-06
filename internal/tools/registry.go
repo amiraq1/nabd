@@ -1387,9 +1387,11 @@ func (r *Registry) execute(ctx context.Context, spec ToolSpec, name string, rawA
 func (r *Registry) expectedApprovalIdentity(name string, rawArgs json.RawMessage) (string, error) {
 	switch name {
 	case "mcp_call":
-		var p struct {
-			Command string `json:"command"`
-		}
+		// Decode the full documented argument object (command, tool, arguments).
+		// A struct that only knows "command" would reject the legitimate payload
+		// under DisallowUnknownFields, so the identity path uses the same
+		// mcpCallArgs shape the executor and the approval preview validate.
+		var p mcpCallArgs
 		// mcp_call is only reachable after approval, so the identity must be
 		// derived from a strictly decoded command: a duplicate "command" key
 		// must not resolve to a different server than the one reviewed.
