@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1212,6 +1213,15 @@ func (r *Registry) approveWithState(name string, rawArgs json.RawMessage, state 
 		return Approval{}, fmt.Errorf("tool %q does not require approval", name)
 	}
 
+	// Every approval token is issued only for argument bytes that the strict
+	// decoder accepts. A duplicate key, unknown field or trailing token would
+	// otherwise be reviewed as one value and executed as another, so it is
+	// rejected here, before the audit write and before any token exists.
+	if err := validateApprovalArgs(name, rawArgs); err != nil {
+		_ = r.logEvent(audit.Event{Event: "denied", Tool: name, ArgsSHA256: hashBytes(rawArgs), Reason: "malformed arguments"})
+		return Approval{}, err
+	}
+
 	if name == "web_fetch" {
 		_, _, canonicalID, err := CanonicalWebFetchURL(rawArgs)
 		if err != nil {
@@ -1380,8 +1390,11 @@ func (r *Registry) expectedApprovalIdentity(name string, rawArgs json.RawMessage
 		var p struct {
 			Command string `json:"command"`
 		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", err
+		// mcp_call is only reachable after approval, so the identity must be
+		// derived from a strictly decoded command: a duplicate "command" key
+		// must not resolve to a different server than the one reviewed.
+		if err := decodeStrictApprovalArgs(rawArgs, &p); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
 		}
 		identity, err := r.MCPIdentity(p.Command)
 		if err != nil {
@@ -1719,13 +1732,16 @@ func (r *Registry) rollbackCreatedDirs(created []string) {
 // executeCreate creates a brand-new file while holding the in-process write
 // mutex. Cross-process exclusion is applied by the caller.
 func (r *Registry) executeCreate(ctx context.Context, args json.RawMessage) (string, error) {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-
+	// Reject malformed arguments before taking the write lock, exactly like the
+	// approval preview does, so a rejected request cannot block other writers.
 	p, err := parseCreateParams(args)
 	if err != nil {
 		return "", err
 	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
 	rel, err := r.resolveSafePath(p.Path)
 	if err != nil {
 		return "", err
@@ -1787,15 +1803,17 @@ func (r *Registry) executeCreate(ctx context.Context, args json.RawMessage) (str
 // executeEdit performs the edit while holding the in-process write mutex.
 // Cross-process exclusion is applied by the caller.
 func (r *Registry) executeEdit(ctx context.Context, args json.RawMessage) (string, error) {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
 	var p struct {
 		Path    string `json:"path"`
 		OldText string `json:"old_text"`
 		NewText string `json:"new_text"`
 	}
-	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
+	// Decode with the same strictness as the approval preview: duplicate keys,
+	// unknown fields and trailing tokens must fail here too, otherwise the
+	// reviewed bytes and the executed bytes could diverge. Validation happens
+	// before the write lock so a malformed request never holds it.
+	if err := decodeStrictApprovalArgs(args, &p); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if p.OldText == "" {
 		return "", fmt.Errorf("old_text cannot be empty")
@@ -1803,6 +1821,9 @@ func (r *Registry) executeEdit(ctx context.Context, args json.RawMessage) (strin
 	if p.OldText == p.NewText {
 		return "", fmt.Errorf("old_text and new_text are identical")
 	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 
 	rel, err := r.resolveSafePath(p.Path)
 	if err != nil {
@@ -1878,11 +1899,13 @@ func (r *Registry) registerOtherTools() {
 		ReadOnly:    false,
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"pkg":{"type":"string","description":"Package pattern, default ./..."}}}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var p struct {
-				Pkg string `json:"pkg"`
-			}
-			if err := json.Unmarshal(args, &p); err != nil {
-				return "", err
+			var p goVerifyArgs
+			// Empty arguments are allowed (the pattern defaults to ./...), but a
+			// supplied object is decoded with the approval-grade rules.
+			if len(bytes.TrimSpace(args)) > 0 {
+				if err := decodeStrictApprovalArgs(args, &p); err != nil {
+					return "", fmt.Errorf("invalid arguments: %w", err)
+				}
 			}
 			pkg, err := r.validatePkgPattern(p.Pkg)
 			if err != nil {
@@ -1947,7 +1970,11 @@ func (r *Registry) registerOtherTools() {
 		Name:        "repo_map",
 		Description: "Generate a compact, deterministic structural map of Go packages, types, methods, and functions in the workspace using Go AST. Read-only and resource-bounded (12 KiB cap).",
 		ReadOnly:    true,
-		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative directory or file path to map (default .)"},"include_unexported":{"type":"boolean","description":"Include unexported symbols (default false)"},"max_files":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of non-test Go files to analyze (default 100, max 400)"}}}`),
+		// The tool already truncates its own output to maxRepoMapOutputBytes
+		// (12 KiB); declaring it here keeps the registry from applying the
+		// 4096-byte default on top and cutting the map in half.
+		MaxOutputBytes: maxRepoMapOutputBytes,
+		Parameters:     json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative directory or file path to map (default .)"},"include_unexported":{"type":"boolean","description":"Include unexported symbols (default false)"},"max_files":{"type":"integer","minimum":1,"maximum":400,"description":"Maximum number of non-test Go files to analyze (default 100, max 400)"}}}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
 			return r.repoMap(ctx, args)
 		},
@@ -1970,13 +1997,9 @@ func (r *Registry) registerOtherTools() {
 		ReadOnly:    false,
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Command to start the MCP server (e.g. nabd-mcp)"},"tool":{"type":"string","description":"Name of the tool to call on the MCP server"},"arguments":{"type":"object","description":"Arguments to pass to the tool"}},"required":["command","tool"]}`),
 		Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var p struct {
-				Command   string                 `json:"command"`
-				Tool      string                 `json:"tool"`
-				Arguments map[string]interface{} `json:"arguments"`
-			}
-			if err := json.Unmarshal(args, &p); err != nil {
-				return "", err
+			var p mcpCallArgs
+			if err := decodeStrictApprovalArgs(args, &p); err != nil {
+				return "", fmt.Errorf("invalid arguments: %w", err)
 			}
 			if p.Command == "" || p.Tool == "" {
 				return "", fmt.Errorf("command and tool are required")

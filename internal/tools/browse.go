@@ -59,11 +59,7 @@ func (r *Registry) CanonicalBrowserStart(rawArgs json.RawMessage) (browser.Start
 	if r == nil || r.browse == nil {
 		return browser.StartRequest{}, "", "", errors.New("browser tools are not enabled")
 	}
-	var p struct {
-		Mode        string `json:"mode"`
-		Profile     string `json:"profile"`
-		UserDataDir string `json:"user_data_dir"`
-	}
+	var p browserStartArgs
 	if err := memory.DecodeStrictJSONObject(rawArgs, &p); err != nil {
 		return browser.StartRequest{}, "", "", fmt.Errorf("invalid browser_start arguments: %w", err)
 	}
