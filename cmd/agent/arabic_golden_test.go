@@ -396,10 +396,7 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 			if !utf8.ValidString(l) {
 				t.Fatalf("line %d invalid UTF-8", i)
 			}
- audit/remediate-20261203
 			assertWrappedLineWidthInvariant(t, l, width, fmt.Sprintf("line %d", i))
-			plain := stripTestANSI(l)
-
 			plain := stripTestANSI(l)
 			if w := lipgloss.Width(l); w > width {
 				// A grapheme cluster cannot be split: a two-column rune never fits
@@ -410,7 +407,6 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 					t.Fatalf("line %d exceeded width %d (got %d across %d clusters: %v)", i, width, w, len(widths), widths)
 				}
 			}
- main
 			for _, r := range plain {
 				if (r >= 0 && r < 0x20) || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 					t.Fatalf("line %d leaked control rune %U", i, r)
