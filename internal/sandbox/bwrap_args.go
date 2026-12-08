@@ -43,6 +43,11 @@ func buildBwrapArgs(p Profile, limiter, absTarget string, args ...string) []stri
 	for _, rel := range p.MaskedFiles {
 		bwrapArgs = append(bwrapArgs, "--ro-bind", "/dev/null", "/workspace/"+rel)
 	}
+	// Remount the sandbox root tmpfs read-only (non-recursive) after all binds
+	// and workspace masks so intermediate parent directories (such as /usr,
+	// /usr/local, and /nabd) cannot be written, while /tmp and writable
+	// /workspace mounts retain their explicit permissions.
+	bwrapArgs = append(bwrapArgs, "--remount-ro", "/")
 	for _, entry := range p.Env {
 		key, value, _ := strings.Cut(entry, "=")
 		bwrapArgs = append(bwrapArgs, "--setenv", key, value)

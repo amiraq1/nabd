@@ -24,6 +24,17 @@ func main() {
 	if _, err := os.Stat("/etc/passwd"); !errors.Is(err, os.ErrNotExist) {
 		fail("host /etc/passwd is visible: %v", err)
 	}
+	if err := os.WriteFile("/nabd-proof-ro", []byte("x"), 0o600); err == nil {
+		fail("sandbox root was writable")
+	}
+	if err := os.WriteFile("/nabd/proof-ro", []byte("x"), 0o600); err == nil {
+		fail("sandbox /nabd parent was writable")
+	}
+	if _, err := os.Stat("/usr"); err == nil {
+		if err := os.WriteFile("/usr/nabd-proof-ro", []byte("x"), 0o600); err == nil {
+			fail("sandbox /usr parent was writable")
+		}
+	}
 	if err := os.WriteFile("/workspace/must-not-exist", []byte("x"), 0o600); err == nil {
 		fail("workspace was writable in a read-only profile")
 	}
