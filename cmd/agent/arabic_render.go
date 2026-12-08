@@ -189,9 +189,9 @@ func isArabicTransparent(r rune) bool {
 	return r == '\u200D' // ZWJ handled transparently if tested directly
 }
 
-// isClusterAttachRune reports whether r attaches to the preceding base rune.
-// This covers Arabic combining marks/Tashkeel and Unicode Mn/Mc/Me/variation selectors
-// (targeted cluster support, not full UAX #29 extended grapheme cluster segmentation).
+// isClusterAttachRune reports whether r attaches to the preceding non-whitespace base rune.
+// This covers Arabic combining marks/Tashkeel, Unicode Mn/Mc/Me, variation selectors,
+// and emoji Fitzpatrick skin-tone modifiers (targeted cluster support, not full UAX #29).
 func isClusterAttachRune(r rune) bool {
 	if isArabicTransparent(r) {
 		return true
@@ -199,7 +199,22 @@ func isClusterAttachRune(r rune) bool {
 	if (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) {
 		return true
 	}
+	if r >= 0x1F3FB && r <= 0x1F3FF {
+		return true
+	}
 	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r)
+}
+
+// clusterRuneEnd returns the exclusive index in runes for the display cluster starting at i.
+func clusterRuneEnd(runes []rune, i int) int {
+	j := i + 1
+	if unicode.IsSpace(runes[i]) {
+		return j
+	}
+	for j < len(runes) && isClusterAttachRune(runes[j]) {
+		j++
+	}
+	return j
 }
 
 func runeJoinType(r rune) arabicJoinType {
@@ -496,10 +511,13 @@ func shapeAndGroupSpans(spans []styledSpan) []styledCluster {
 		var cb strings.Builder
 		cb.WriteRune(base.r)
 		j := i + 1
-		// Keep combining marks attached to their base rune when they share protectLTR.
-		for j < len(shapedRunes) && shapedRunes[j].protectLTR == base.protectLTR && isClusterAttachRune(shapedRunes[j].r) {
-			cb.WriteRune(shapedRunes[j].r)
-			j++
+		// Keep combining marks attached to their non-whitespace base rune when they share
+		// protectLTR; never fold marks into whitespace clusters that wrapping may drop.
+		if !unicode.IsSpace(base.r) {
+			for j < len(shapedRunes) && shapedRunes[j].protectLTR == base.protectLTR && isClusterAttachRune(shapedRunes[j].r) {
+				cb.WriteRune(shapedRunes[j].r)
+				j++
+			}
 		}
 		text := cb.String()
 		clusters = append(clusters, styledCluster{
@@ -1103,7 +1121,7 @@ func clampClustersToWidth(clusters []styledCluster, maxWidth int, baseRTL bool) 
 		start := len(clusters)
 		for start > 0 {
 			c := clusters[start-1]
-			if w > 0 && w+c.width > maxWidth {
+			if c.width > 0 && w > 0 && w+c.width > maxWidth {
 				break
 			}
 			w += c.width
@@ -1113,7 +1131,7 @@ func clampClustersToWidth(clusters []styledCluster, maxWidth int, baseRTL bool) 
 	}
 	var res []styledCluster
 	for _, c := range clusters {
-		if w > 0 && w+c.width > maxWidth {
+		if c.width > 0 && w > 0 && w+c.width > maxWidth {
 			break
 		}
 		res = append(res, c)
@@ -1184,14 +1202,8 @@ func wrapClustersByWidthPlain(s string, maxWidth int) []string {
 	for _, sp := range spans {
 		runes := []rune(sp.text)
 		for i := 0; i < len(runes); {
-			var cb strings.Builder
-			cb.WriteRune(runes[i])
-			j := i + 1
-			for j < len(runes) && isClusterAttachRune(runes[j]) {
-				cb.WriteRune(runes[j])
-				j++
-			}
-			t := cb.String()
+			j := clusterRuneEnd(runes, i)
+			t := string(runes[i:j])
 			clusters = append(clusters, styledCluster{
 				text:  t,
 				sgr:   sp.sgr,
@@ -1356,21 +1368,23 @@ func splitByVisualWidthClusters(s string, maxWidth int) []string {
 		}
 
 		// Read one base rune plus any immediately following combining/attach runes.
-		_, size := utf8.DecodeRuneInString(s[i:])
+		r0, size := utf8.DecodeRuneInString(s[i:])
 		end := i + size
-		for end < len(s) {
-			if s[end] == 0x1b {
-				break
+		if !unicode.IsSpace(r0) {
+			for end < len(s) {
+				if s[end] == 0x1b {
+					break
+				}
+				nr, nsize := utf8.DecodeRuneInString(s[end:])
+				if !isClusterAttachRune(nr) {
+					break
+				}
+				end += nsize
 			}
-			nr, nsize := utf8.DecodeRuneInString(s[end:])
-			if !isClusterAttachRune(nr) {
-				break
-			}
-			end += nsize
 		}
 		cluster := s[i:end]
 		cw := lipgloss.Width(cluster)
-		if curWidth > 0 && curWidth+cw > maxWidth {
+		if cw > 0 && curWidth > 0 && curWidth+cw > maxWidth {
 			flush()
 		}
 		cur.WriteString(cluster)
