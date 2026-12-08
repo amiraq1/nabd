@@ -265,7 +265,7 @@ func TestClipboardDefaultCmdRunnerHangAndForkCleanup(t *testing.T) {
 }
 
 func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
-	runWithStub := func(t *testing.T, mode string, env systemEnv, ctx context.Context, payload string, tools ...string) (clipboardResult, error, int) {
+	runWithStub := func(t *testing.T, mode string, env systemEnv, ctx context.Context, payload string, tools ...string) (clipboardResult, int, error) {
 		t.Helper()
 		binDir := t.TempDir()
 		workTmp := t.TempDir()
@@ -288,12 +288,12 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 				t.Cleanup(func() { _ = syscall.Kill(grandchildPID, syscall.SIGKILL) })
 			}
 		}
-		return res, err, grandchildPID
+		return res, grandchildPID, err
 	}
 
 	t.Run("A_wayland_only", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: false}
-		res, err, _ := runWithStub(t, "capture", env, context.Background(), "wayland-only", "wl-copy")
+		res, _, err := runWithStub(t, "capture", env, context.Background(), "wayland-only", "wl-copy")
 		if err != nil || res.Method != "wl-copy" {
 			t.Fatalf("expected wl-copy success, got %+v (err=%v)", res, err)
 		}
@@ -301,7 +301,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 	t.Run("B_x11_only_fallback_xsel", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: false, isX11: true}
-		res, err, _ := runWithStub(t, "capture", env, context.Background(), "x11-only", "xsel")
+		res, _, err := runWithStub(t, "capture", env, context.Background(), "x11-only", "xsel")
 		if err != nil || res.Method != "xsel" {
 			t.Fatalf("expected xsel success on x11 without xclip, got %+v (err=%v)", res, err)
 		}
@@ -309,7 +309,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 	t.Run("C_wslg_both_wayland_and_x11_prefers_wayland", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true}
-		res, err, _ := runWithStub(t, "capture", env, context.Background(), "wslg-wl", "wl-copy", "xclip", "xsel")
+		res, _, err := runWithStub(t, "capture", env, context.Background(), "wslg-wl", "wl-copy", "xclip", "xsel")
 		if err != nil || res.Method != "wl-copy" {
 			t.Fatalf("expected wl-copy priority under WSLg, got %+v (err=%v)", res, err)
 		}
@@ -317,7 +317,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 	t.Run("C_wslg_wayland_missing_falls_back_to_xsel", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true}
-		res, err, _ := runWithStub(t, "capture", env, context.Background(), "wslg-xsel", "xsel")
+		res, _, err := runWithStub(t, "capture", env, context.Background(), "wslg-xsel", "xsel")
 		if err != nil || res.Method != "xsel" {
 			t.Fatalf("expected xsel fallback when wl-copy/xclip missing, got %+v (err=%v)", res, err)
 		}
@@ -327,7 +327,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 		var ttyBuf bytes.Buffer
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true, isTTY: true, ttyWriter: &ttyBuf}
 		large := strings.Repeat("W", 128*1024)
-		_, err, pid := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "wl-copy")
+		_, pid, err := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "wl-copy")
 		if !errors.Is(err, exec.ErrWaitDelay) {
 			t.Fatalf("expected exec.ErrWaitDelay preserved on WSLg, got %v", err)
 		}
@@ -343,7 +343,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 	t.Run("C_G_wslg_xclip_waitdelay_not_masked_by_missing_xsel", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true}
 		large := strings.Repeat("X", 128*1024)
-		_, err, pid := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "xclip")
+		_, pid, err := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "xclip")
 		if !errors.Is(err, exec.ErrWaitDelay) || !strings.Contains(err.Error(), "xclip") {
 			t.Fatalf("expected xclip exec.ErrWaitDelay preserved against missing xsel, got %v", err)
 		}
@@ -356,7 +356,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 	t.Run("C_wslg_wl_copy_waitdelay_skips_secondary_xclip_tool", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true}
 		large := strings.Repeat("Q", 128*1024)
-		_, err, pid := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "wl-copy", "xclip")
+		_, pid, err := runWithStub(t, "exit0_child_keeps_stdin", env, context.Background(), large, "wl-copy", "xclip")
 		if !errors.Is(err, exec.ErrWaitDelay) || !strings.Contains(err.Error(), "wl-copy") {
 			t.Fatalf("expected wl-copy exec.ErrWaitDelay without masking by secondary tool, got %v", err)
 		}
@@ -368,7 +368,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 	t.Run("D_no_provider_unavailable_vs_osc52", func(t *testing.T) {
 		envNoTTY := systemEnv{goos: "linux", isWayland: true, isX11: true, isTTY: false}
-		_, err, _ := runWithStub(t, "capture", envNoTTY, context.Background(), "hello")
+		_, _, err := runWithStub(t, "capture", envNoTTY, context.Background(), "hello")
 		if err == nil || !strings.Contains(err.Error(), "no available clipboard tool found on this system") {
 			t.Fatalf("expected clean no-provider error, got %v", err)
 		}
@@ -378,7 +378,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 		var ttyBuf bytes.Buffer
 		envTTY := systemEnv{goos: "linux", isWayland: true, isX11: true, isTTY: true, ttyWriter: &ttyBuf}
-		res, err, _ := runWithStub(t, "capture", envTTY, context.Background(), "hello")
+		res, _, err := runWithStub(t, "capture", envTTY, context.Background(), "hello")
 		if err != nil || res.Method != "OSC 52" || !res.Unconfirmed || ttyBuf.Len() == 0 {
 			t.Fatalf("expected OSC 52 fallback when no local tool exists on TTY, got %+v (err=%v)", res, err)
 		}
@@ -389,7 +389,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true, isTTY: true, ttyWriter: &ttyBuf}
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
-		_, err, pid := runWithStub(t, "hang_with_child", env, ctx, "hang", "wl-copy")
+		_, pid, err := runWithStub(t, "hang_with_child", env, ctx, "hang", "wl-copy")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 		}
@@ -407,7 +407,7 @@ func TestClipboardWSLgAndLifecycleCases(t *testing.T) {
 
 	t.Run("H_epipe_early_exit_large_payload_via_copyToClipboard", func(t *testing.T) {
 		env := systemEnv{goos: "linux", isWayland: true, isX11: true}
-		res, err, _ := runWithStub(t, "exit0_no_read", env, context.Background(), strings.Repeat("Z", maxClipboardSize), "wl-copy")
+		res, _, err := runWithStub(t, "exit0_no_read", env, context.Background(), strings.Repeat("Z", maxClipboardSize), "wl-copy")
 		if err != nil || res.Method != "wl-copy" {
 			t.Fatalf("expected early exit 0 EPIPE handled cleanly through copyToClipboard, got %+v (err=%v)", res, err)
 		}
