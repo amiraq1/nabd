@@ -245,7 +245,6 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("closing %s: %w", tmpPath, err)
 	}
 
- audit/remediate-20261209
 	if info, err := os.Lstat(targetPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to overwrite symlink %s", targetPath)
@@ -259,7 +258,6 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 	// open a window with no file at all, and a crash inside it would lose the
 	// key, so removal is only a fallback for a target held open without
 	// FILE_SHARE_DELETE.
- main
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		if runtime.GOOS != "windows" {
 			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)

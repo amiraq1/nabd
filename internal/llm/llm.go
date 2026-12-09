@@ -387,15 +387,15 @@ func readAPIKeyFileNamed(envName, path string) (string, error) {
 		case errors.Is(err, safefs.ErrTooLarge):
 			return "", fmt.Errorf("%s exceeds maximum size of 4KiB (%w)", envName, err)
 		case errors.Is(err, safefs.ErrPermission):
- audit/remediate-20261209
-			return "", fmt.Errorf("%s permissions are too open (must be 0600 or less): %w", envName, err)
+			return "", fmt.Errorf(
+				"%s permissions are too open (must be 0600 or less): %w\nTo fix: %s",
+				envName, err, safefs.PermissionHint(path),
+			)
 		case errors.Is(err, safefs.ErrOwner):
-			return "", fmt.Errorf("%s owner invalid: %w", envName, err)
-
-			return "", fmt.Errorf("NABD_API_KEY_FILE permissions are too open (must be 0600 or less): %w\nTo fix: %s", err, safefs.PermissionHint(path))
-		case errors.Is(err, safefs.ErrOwner):
-			return "", fmt.Errorf("NABD_API_KEY_FILE owner invalid: %w\nTo fix: %s", err, safefs.PermissionHint(path))
- main
+			return "", fmt.Errorf(
+				"%s owner invalid: %w\nTo fix: %s",
+				envName, err, safefs.PermissionHint(path),
+			)
 		default:
 			return "", fmt.Errorf("read %s: %w", envName, err)
 		}
