@@ -54,8 +54,18 @@ func current() Backend {
 
 func (b *linuxBackend) Name() string { return "linux-user-namespace+bubblewrap" }
 
+func (b *linuxBackend) bwrapPath() string {
+	if bwrapOverride != "" {
+		return bwrapOverride
+	}
+	if b == nil {
+		return ""
+	}
+	return b.bwrap
+}
+
 func (b *linuxBackend) Available() bool {
-	return b != nil && b.bwrap != ""
+	return b != nil && b.bwrapPath() != ""
 }
 
 func siblingBinary(name string) (string, error) {
@@ -99,7 +109,7 @@ func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, a
 
 	bwrapArgs := buildBwrapArgs(p, limiter, abs, args...)
 
-	cmd := exec.CommandContext(ctx, b.bwrap, bwrapArgs...)
+	cmd := exec.CommandContext(ctx, b.bwrapPath(), bwrapArgs...)
 	cmd.Env = bwrapHostEnv()
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, nil
@@ -111,9 +121,6 @@ func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, a
 func (b *linuxBackend) Prove(ctx context.Context) error {
 	if b == nil || !b.Available() {
 		return ErrUnavailable
-	}
-	if bwrapOverride != "" {
-		b.bwrap = bwrapOverride
 	}
 	probe := probeOverride
 	if probe == "" {
