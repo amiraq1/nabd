@@ -441,18 +441,6 @@ func (s *Store) listLocked() ([]Entry, error) {
 	return entries, nil
 }
 
-// diskUsageLocked includes orphaned files and fails closed on unexpected types.
-// The mutex protects writers in this Store; other processes are not coordinated.
-func (s *Store) diskUsageLocked() (int64, error) {
-	total, _, err := s.diskUsageAndCountLocked()
-	if err != nil {
-		return 0, err
-	}
-	if total > maxTotalBytes {
-		return 0, fmt.Errorf("shadow: total backup quota exceeded")
-	}
-	return total, nil
-}
 func (s *Store) readLimited(name string, limit int64) ([]byte, error) {
 	f, err := s.root.Open(name)
 	if err != nil {

@@ -62,7 +62,8 @@ func TestStartRetentionNilContextAndExternalCancel(t *testing.T) {
 	}
 
 	// Nil context must not panic and must stop cleanly.
-	store.StartRetention(nil, time.Hour) //nolint:staticcheck // intentionally testing nil context safety
+	//lint:ignore SA1012 intentionally testing defensive nil context guard
+	store.StartRetention(nil, time.Hour)
 	store.StopRetention()
 }
 
