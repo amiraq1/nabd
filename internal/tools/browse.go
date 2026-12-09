@@ -355,6 +355,15 @@ func (r *Registry) registerBrowseTools() {
 				if err := decodeStrictJSONObject(args, &p); err != nil {
 					return "", fmt.Errorf("invalid browser_scroll arguments: %w", err)
 				}
+				if strings.TrimSpace(p.SessionID) == "" {
+					return "", errors.New("session_id is required")
+				}
+				if strings.TrimSpace(p.SnapshotID) == "" {
+					return "", errors.New("snapshot_id is required")
+				}
+				if p.Ref != nil && *p.Ref <= 0 {
+					return "", errors.New("ref must be a positive number from the latest snapshot")
+				}
 				if err := rejectModelApprovalID(p.ApprovalID); err != nil {
 					return "", err
 				}

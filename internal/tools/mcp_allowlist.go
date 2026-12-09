@@ -122,21 +122,36 @@ func validateServer(name string, spec MCPServerConfig) (MCPServer, error) {
 	if !validDigest(spec.SHA256) {
 		return MCPServer{}, fmt.Errorf("invalid executable sha256")
 	}
-	if got, err := digestFile(spec.Executable); err != nil || got != spec.SHA256 {
-		return MCPServer{}, fmt.Errorf("executable digest mismatch (err=%v)", err)
+	spec.SHA256 = strings.ToLower(spec.SHA256)
+	gotExe, err := digestFile(spec.Executable)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("executable digest mismatch: %w", err)
+	}
+	if gotExe != spec.SHA256 {
+		return MCPServer{}, fmt.Errorf("executable digest mismatch")
 	}
 	if !filepath.IsAbs(spec.Guard) || !validDigest(spec.GuardSHA256) {
 		return MCPServer{}, fmt.Errorf("guard path and sha256 are required")
 	}
-	if got, err := digestFile(spec.Guard); err != nil || got != spec.GuardSHA256 {
-		return MCPServer{}, fmt.Errorf("guard digest mismatch (err=%v)", err)
+	spec.GuardSHA256 = strings.ToLower(spec.GuardSHA256)
+	gotGuard, err := digestFile(spec.Guard)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("guard digest mismatch: %w", err)
+	}
+	if gotGuard != spec.GuardSHA256 {
+		return MCPServer{}, fmt.Errorf("guard digest mismatch")
 	}
 	if spec.UserGuard != "" {
 		if !filepath.IsAbs(spec.UserGuard) || !validDigest(spec.UserGuardSHA256) {
 			return MCPServer{}, fmt.Errorf("user guard path and sha256 are required together")
 		}
-		if got, err := digestFile(spec.UserGuard); err != nil || got != spec.UserGuardSHA256 {
-			return MCPServer{}, fmt.Errorf("user guard digest mismatch (err=%v)", err)
+		spec.UserGuardSHA256 = strings.ToLower(spec.UserGuardSHA256)
+		gotUserGuard, err := digestFile(spec.UserGuard)
+		if err != nil {
+			return MCPServer{}, fmt.Errorf("user guard digest mismatch: %w", err)
+		}
+		if gotUserGuard != spec.UserGuardSHA256 {
+			return MCPServer{}, fmt.Errorf("user guard digest mismatch")
 		}
 	}
 	for _, arg := range append(append([]string{}, spec.Args...), spec.UserGuardArgs...) {

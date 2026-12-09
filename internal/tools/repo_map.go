@@ -55,36 +55,9 @@ func parseRepoMapArgs(args json.RawMessage) (repoMapArgs, error) {
 	return p, nil
 }
 
-// validateRepoMapPath checks that rawPath is safe, resides in the workspace root,
-// and verifies that none of its path components is a symlink.
-// Note on TOCTOU: Although checking components via Lstat detects symlinks at check time,
-// a concurrent modification could replace a path component before opening.
-// In NabdCoder, os.Root enforces containment at open time as the primary barrier.
+// validateRepoMapPath delegates to validateWorkspaceWalkPath.
 func (r *Registry) validateRepoMapPath(rawPath string) (string, error) {
-	rel, err := r.resolveSafePath(rawPath)
-	if err != nil {
-		return "", err
-	}
-	if rel == "." {
-		return ".", nil
-	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	cur := ""
-	for _, part := range parts {
-		if cur == "" {
-			cur = part
-		} else {
-			cur = cur + "/" + part
-		}
-		info, err := r.root.Lstat(cur)
-		if err != nil {
-			return "", fmt.Errorf("stat path component %q: %w", cur, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("symlink path components are not allowed: %s", cur)
-		}
-	}
-	return rel, nil
+	return r.validateWorkspaceWalkPath(rawPath)
 }
 
 func shouldSkipRepoMapDir(name string) bool {

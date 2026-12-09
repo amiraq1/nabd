@@ -82,34 +82,9 @@ func parseGrepSearchArgs(args json.RawMessage) (grepSearchArgs, error) {
 	return p, nil
 }
 
-// validateGrepSearchPath mirrors validateRepoMapPath: the target must resolve
-// inside the workspace, avoid sensitive paths, and have no symlink component.
-// os.Root remains the primary containment barrier at open time.
+// validateGrepSearchPath delegates to validateWorkspaceWalkPath.
 func (r *Registry) validateGrepSearchPath(rawPath string) (string, error) {
-	rel, err := r.resolveSafePath(rawPath)
-	if err != nil {
-		return "", err
-	}
-	if rel == "." {
-		return ".", nil
-	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	cur := ""
-	for _, part := range parts {
-		if cur == "" {
-			cur = part
-		} else {
-			cur = cur + "/" + part
-		}
-		info, err := r.root.Lstat(cur)
-		if err != nil {
-			return "", fmt.Errorf("stat path component %q: %w", cur, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("symlink path components are not allowed: %s", cur)
-		}
-	}
-	return rel, nil
+	return r.validateWorkspaceWalkPath(rawPath)
 }
 
 func grepGlobMatches(glob, rel string) bool {
@@ -292,6 +267,8 @@ func (r *Registry) grepSearch(ctx context.Context, args json.RawMessage) (string
 					}
 					if curr.depth < maxGrepDepth {
 						queue = append(queue, dirWork{rel: childRel, depth: curr.depth + 1})
+					} else {
+						truncated = true
 					}
 					continue
 				}

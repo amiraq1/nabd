@@ -68,6 +68,7 @@ func LoadREAConfigFromEnv() (*REAConfig, error) {
 	if !validDigest(sha) {
 		return nil, fmt.Errorf("تجزئة SHA-256 غير صالحة في %s: يجب أن تكون بطول 64 حرفاً بنظام hex: %s", REAMCPSHA256Env, sha)
 	}
+	sha = strings.ToLower(sha)
 
 	// Verify binary exists, is regular, and matches digest
 	gotSHA, err := digestFile(bin)
@@ -78,17 +79,23 @@ func LoadREAConfigFromEnv() (*REAConfig, error) {
 		return nil, fmt.Errorf("عدم تطابق تجزئة REA التنفيذي: المتوقع %s والمحسوب %s", sha, gotSHA)
 	}
 
-	// 3. Validate mandatory target directory (must be absolute, exist, and be a directory)
+	// 3. Validate mandatory target directory (must be absolute, exist, non-symlink, and a directory)
 	targetDir := strings.TrimSpace(os.Getenv(REATargetDirEnv))
 	if targetDir == "" {
 		return nil, fmt.Errorf("مجلد هدف التحليل لـ REA إلزامي: يجب تعيين %s بمسار مطلق للمجلد المراد فحصه", REATargetDirEnv)
 	}
+	if strings.ContainsAny(targetDir, "\x00\n\r\t") {
+		return nil, fmt.Errorf("مسار مجلد هدف REA يحتوي على محارف تحكم غير مقبولة")
+	}
 	if !filepath.IsAbs(targetDir) {
 		return nil, fmt.Errorf("مسار مجلد هدف REA (%s) غير صالح: يجب أن يكون مساراً مطلقاً: %s", REATargetDirEnv, targetDir)
 	}
-	info, err := os.Stat(targetDir)
+	info, err := os.Lstat(targetDir)
 	if err != nil {
 		return nil, fmt.Errorf("تعذر الوصول إلى مجلد هدف REA (%s): %w", targetDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("مسار مجلد هدف REA لا يمكن أن يكون رابطاً رمزياً: %s", targetDir)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("مسار هدف REA ليس مجلداً: %s", targetDir)
@@ -96,14 +103,19 @@ func LoadREAConfigFromEnv() (*REAConfig, error) {
 
 	// 4. Resolve and validate Guard
 	guardPath := strings.TrimSpace(os.Getenv(REAMCPGuardEnv))
-	guardSHA := strings.TrimSpace(os.Getenv(REAMCPGuardSHA256Env))
+	guardSHA := strings.ToLower(strings.TrimSpace(os.Getenv(REAMCPGuardSHA256Env)))
 	if guardPath == "" {
 		guardPath, err = mcpGuardPath()
 		if err != nil {
 			return nil, fmt.Errorf("تعذر تحديد مسار حارس العمليات mcp-guard: %w", err)
 		}
-	} else if !filepath.IsAbs(guardPath) {
-		return nil, fmt.Errorf("مسار حارس REA (%s) يجب أن يكون مطلقاً: %s", REAMCPGuardEnv, guardPath)
+	} else {
+		if strings.ContainsAny(guardPath, "\x00\n\r\t") {
+			return nil, fmt.Errorf("مسار حارس REA يحتوي على محارف تحكم غير مقبولة")
+		}
+		if !filepath.IsAbs(guardPath) {
+			return nil, fmt.Errorf("مسار حارس REA (%s) يجب أن يكون مطلقاً: %s", REAMCPGuardEnv, guardPath)
+		}
 	}
 
 	gotGuardSHA, err := digestFile(guardPath)
