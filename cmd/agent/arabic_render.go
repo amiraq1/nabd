@@ -67,10 +67,14 @@ func needsArabicDisplay(s string) bool {
 	return false
 }
 
-// Arabic Joining_Type classification based on Unicode ArabicShaping.txt (Unicode 15.1/16.0).
+// Arabic Joining_Type classification based on Unicode ArabicShaping.txt. The Urdu letters
+// (ٹ ڈ ڑ ں ھ ہ ے) were verified against ArabicShaping-18.0.0 and UnicodeData 18.0.0
+// (https://www.unicode.org/Public/UCD/latest/ucd/); the earlier entries are stable across
+// Unicode 15.1-18.0.
 // Coverage includes standard Arabic letters mapped to Arabic Presentation Forms-B
-// (U+FE80..U+FEFC), common extended Arabic-script letters (چ گ پ ژ ک ی ڤ) mapped to
-// Presentation Forms-A (U+FB50..U+FDFF), Tatweel (U+0640), and Lam-Alef ligatures.
+// (U+FE80..U+FEFC), common extended Arabic-script letters (چ گ پ ژ ک ی ڤ and the Urdu
+// letters above) mapped to Presentation Forms-A (U+FB50..U+FDFF), Tatweel (U+0640), and
+// Lam-Alef ligatures.
 // Extended Arabic-script letters outside this table are preserved at their logical
 // codepoints (never dropped).
 type arabicJoinType uint8
@@ -133,13 +137,20 @@ var arabicFormsTable = map[rune]arabicGlyphForms{
 	0x0648: {joinRight, 0xFEED, 0xFEEE, 0, 0},             // و WAW
 	0x0649: {joinRight, 0xFEEF, 0xFEF0, 0, 0},             // ى ALEF MAKSURA
 	0x064A: {joinDual, 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4},    // ي YEH
+	0x0679: {joinDual, 0xFB66, 0xFB67, 0xFB68, 0xFB69},    // ٹ TTEH
 	0x067E: {joinDual, 0xFB56, 0xFB57, 0xFB58, 0xFB59},    // پ PEH
 	0x0686: {joinDual, 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D},    // چ TCHEH
+	0x0688: {joinRight, 0xFB88, 0xFB89, 0, 0},             // ڈ DDAL
+	0x0691: {joinRight, 0xFB8C, 0xFB8D, 0, 0},             // ڑ RREH
 	0x0698: {joinRight, 0xFB8A, 0xFB8B, 0, 0},             // ژ JEH
 	0x06A4: {joinDual, 0xFB6A, 0xFB6B, 0xFB6C, 0xFB6D},    // ڤ VEH
 	0x06A9: {joinDual, 0xFB8E, 0xFB8F, 0xFB90, 0xFB91},    // ک KEHEH
 	0x06AF: {joinDual, 0xFB92, 0xFB93, 0xFB94, 0xFB95},    // گ GAF
+	0x06BA: {joinDual, 0xFB9E, 0xFB9F, 0, 0},              // ں NOON GHUNNA (no initial/medial forms)
+	0x06BE: {joinDual, 0xFBAA, 0xFBAB, 0xFBAC, 0xFBAD},    // ھ HEH DOACHASHMEE
+	0x06C1: {joinDual, 0xFBA6, 0xFBA7, 0xFBA8, 0xFBA9},    // ہ HEH GOAL
 	0x06CC: {joinDual, 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF},    // ی FARSI YEH
+	0x06D2: {joinRight, 0xFBAE, 0xFBAF, 0, 0},             // ے YEH BARREE
 }
 
 func lamAlefLigature(alef rune, connectPrev bool) (rune, bool) {
@@ -178,9 +189,9 @@ func isArabicTransparent(r rune) bool {
 	return r == '\u200D' // ZWJ handled transparently if tested directly
 }
 
-// isClusterAttachRune reports whether r attaches to the preceding base rune.
-// This covers Arabic combining marks/Tashkeel and Unicode Mn/Mc/Me/variation selectors
-// (targeted cluster support, not full UAX #29 extended grapheme cluster segmentation).
+// isClusterAttachRune reports whether r attaches to the preceding non-whitespace base rune.
+// This covers Arabic combining marks/Tashkeel, Unicode Mn/Mc/Me, variation selectors,
+// and emoji Fitzpatrick skin-tone modifiers (targeted cluster support, not full UAX #29).
 func isClusterAttachRune(r rune) bool {
 	if isArabicTransparent(r) {
 		return true
@@ -188,7 +199,22 @@ func isClusterAttachRune(r rune) bool {
 	if (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) {
 		return true
 	}
+	if r >= 0x1F3FB && r <= 0x1F3FF {
+		return true
+	}
 	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r)
+}
+
+// clusterRuneEnd returns the exclusive index in runes for the display cluster starting at i.
+func clusterRuneEnd(runes []rune, i int) int {
+	j := i + 1
+	if unicode.IsSpace(runes[i]) {
+		return j
+	}
+	for j < len(runes) && isClusterAttachRune(runes[j]) {
+		j++
+	}
+	return j
 }
 
 func runeJoinType(r rune) arabicJoinType {
@@ -202,6 +228,21 @@ func runeJoinType(r rune) arabicJoinType {
 		return entry.join
 	}
 	return joinNone
+}
+
+// effectiveJoinType is runeJoinType adjusted to the presentation forms this renderer can
+// actually emit. A Dual_Joining letter that has no initial or medial presentation form
+// (currently only U+06BA NOON GHUNNA) cannot connect to the following letter, so it is
+// treated as Right_Joining. This keeps its neighbours from choosing connected shapes
+// toward a glyph that would render isolated. The logical letter is never changed.
+func effectiveJoinType(r rune) arabicJoinType {
+	jt := runeJoinType(r)
+	if jt == joinDual {
+		if entry, ok := arabicFormsTable[r]; ok && (entry.initial == 0 || entry.medial == 0) {
+			return joinRight
+		}
+	}
+	return jt
 }
 
 func canJoinLeft(j arabicJoinType) bool {
@@ -366,7 +407,7 @@ func shapeAndGroupSpans(spans []styledSpan) []styledCluster {
 		if sr.protectLTR {
 			joinTypes[i] = joinNone
 		} else {
-			joinTypes[i] = runeJoinType(sr.r)
+			joinTypes[i] = effectiveJoinType(sr.r)
 		}
 	}
 
@@ -407,7 +448,10 @@ func shapeAndGroupSpans(spans []styledSpan) []styledCluster {
 		}
 
 		// ZWJ acts solely as a join-causing control and is not emitted as a visible rune.
-		if sr.r == '\u200D' {
+		// ZWNJ (Joining_Type U) already broke joining above because runeJoinType reports
+		// joinNone for it; it is dropped from the visual output only after neighbours
+		// have been shaped. Marks that follow it attach to the previous base cluster.
+		if sr.r == '\u200D' || sr.r == '\u200C' {
 			continue
 		}
 
@@ -467,10 +511,13 @@ func shapeAndGroupSpans(spans []styledSpan) []styledCluster {
 		var cb strings.Builder
 		cb.WriteRune(base.r)
 		j := i + 1
-		// Keep combining marks attached to their base rune when they share protectLTR.
-		for j < len(shapedRunes) && shapedRunes[j].protectLTR == base.protectLTR && isClusterAttachRune(shapedRunes[j].r) {
-			cb.WriteRune(shapedRunes[j].r)
-			j++
+		// Keep combining marks attached to their non-whitespace base rune when they share
+		// protectLTR; never fold marks into whitespace clusters that wrapping may drop.
+		if !unicode.IsSpace(base.r) {
+			for j < len(shapedRunes) && shapedRunes[j].protectLTR == base.protectLTR && isClusterAttachRune(shapedRunes[j].r) {
+				cb.WriteRune(shapedRunes[j].r)
+				j++
+			}
 		}
 		text := cb.String()
 		clusters = append(clusters, styledCluster{
@@ -486,6 +533,12 @@ func shapeAndGroupSpans(spans []styledSpan) []styledCluster {
 }
 
 func classifyCluster(r rune, protectLTR bool) bidiClass {
+	// Whitespace is classified first, even inside protected LTR text, so it stays a
+	// wrap opportunity. Protected clusters keep LTR ordering in reorderLinePracticalBiDi
+	// through their protectLTR flag, not through this class.
+	if unicode.IsSpace(r) {
+		return clsWS
+	}
 	if protectLTR {
 		return clsLTR
 	}
@@ -494,9 +547,6 @@ func classifyCluster(r rune, protectLTR bool) bidiClass {
 	}
 	if r >= '0' && r <= '9' {
 		return clsEN
-	}
-	if unicode.IsSpace(r) {
-		return clsWS
 	}
 	switch r {
 	case '(', '[', '{':
@@ -511,6 +561,17 @@ func classifyCluster(r rune, protectLTR bool) bidiClass {
 		return clsLTR
 	}
 	return clsNeutral
+}
+
+// isEuropeanTerminatorRune reports the small set of Bidi_Class ET symbols this renderer
+// glues to adjacent digits. The set is intentionally limited; currency signs and the
+// rest of ET are not handled. Source: UnicodeData 18.0.0.
+func isEuropeanTerminatorRune(r rune) bool {
+	switch r {
+	case '%', '\u2030', '\u2031', '\u00B0', '\u00B1', '\u066A':
+		return true
+	}
+	return false
 }
 
 func mirrorBracketRune(r rune) rune {
@@ -707,6 +768,45 @@ func reorderLinePracticalBiDi(clusters []styledCluster, baseRTL bool) []styledCl
 	}
 	isStrongOrNumLTR := func(c styledCluster) bool {
 		return c.protectLTR || c.dir == clsLTR || c.dir == clsEN || c.dir == clsAN
+	}
+
+	// Practical numeric adjacency (not a full UAX #9 W4/W5 implementation):
+	//   - A European Terminator (Bidi_Class ET in UnicodeData 18.0.0: % U+0025, U+2030, U+2031,
+	//     U+00B0, U+00B1, U+066A) directly adjacent to an EN/AN cluster, or to an already
+	//     glued terminator, joins that number's LTR run on either side. Spaces break adjacency.
+	//   - '+' (Bidi_Class ES, not ET) is not a terminator. As a project policy it is kept
+	//     attached to a following EN/AN number (+966) unless it directly follows another
+	//     LTR/number token, which leaves sums such as 1+2 on the existing behavior.
+	isNumberCluster := func(c styledCluster) bool {
+		return !c.protectLTR && (c.dir == clsEN || c.dir == clsAN)
+	}
+	isTerminatorCluster := func(c styledCluster) bool {
+		if c.protectLTR || c.dir == clsLTR || c.dir == clsEN || c.dir == clsAN || c.dir == clsWS {
+			return false
+		}
+		r, size := utf8.DecodeRuneInString(c.text)
+		return size == len(c.text) && isEuropeanTerminatorRune(r)
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := 0; i < n; i++ {
+			if isLTRToken[i] || !isTerminatorCluster(out[i]) {
+				continue
+			}
+			if (i > 0 && isLTRToken[i-1] && (isNumberCluster(out[i-1]) || isTerminatorCluster(out[i-1]))) ||
+				(i+1 < n && (isNumberCluster(out[i+1]) || (isLTRToken[i+1] && isTerminatorCluster(out[i+1])))) {
+				isLTRToken[i] = true
+				changed = true
+			}
+		}
+	}
+	for i := 0; i+1 < n; i++ {
+		if isLTRToken[i] || out[i].protectLTR || out[i].text != "+" {
+			continue
+		}
+		if isNumberCluster(out[i+1]) && (i == 0 || !isLTRToken[i-1]) {
+			isLTRToken[i] = true
+		}
 	}
 
 	// Glue path/numeric connectors flanked by LTR/digit tokens.
@@ -972,6 +1072,13 @@ func formatVisualClusters(clusters []styledCluster) string {
 //	Shape+Cluster -> Width-Measured Wrap (avail) -> Practical Line BiDi Reorder
 //
 // on a single logical paragraph (no embedded '\n') and returns visual lines <= avail.
+//
+// One case is deliberate: a grapheme cluster is indivisible. When a single
+// cluster is wider than avail (a two-column East Asian ideograph at avail == 1,
+// for example) it is emitted alone on its own line, and that line may exceed
+// avail. Splitting it would emit half a glyph and dropping it would lose text,
+// so the width target yields to cluster integrity in exactly this case. Every
+// other line stays <= avail.
 func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
 	if avail <= 0 {
 		avail = 1
@@ -1000,7 +1107,7 @@ func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
 		lineStr := formatVisualClusters(reordered)
 		// Guard against any rare width discrepancy by clamping at cluster boundaries.
 		if lipgloss.Width(lineStr) > avail {
-			reordered = clampClustersToWidth(reordered, avail)
+			reordered = clampClustersToWidth(reordered, avail, baseRTL)
 			lineStr = formatVisualClusters(reordered)
 		}
 		out[i] = lineStr
@@ -1008,14 +1115,32 @@ func renderArabicParagraphSpans(spans []styledSpan, avail int) []string {
 	return out
 }
 
-func clampClustersToWidth(clusters []styledCluster, maxWidth int) []styledCluster {
+// clampClustersToWidth trims visual-order clusters (left to right, as produced by
+// reorderLinePracticalBiDi) to at most maxWidth cells at cluster boundaries. In an LTR
+// base line the overflow is removed from the visual right, keeping the start of the
+// sentence. In an RTL base line the sentence starts at the visual right, so the overflow
+// is removed from the visual left instead. Clusters are never split, so combining marks
+// stay with their base and every kept cluster keeps its own SGR.
+func clampClustersToWidth(clusters []styledCluster, maxWidth int, baseRTL bool) []styledCluster {
 	if maxWidth <= 0 {
 		return nil
 	}
-	var res []styledCluster
 	w := 0
+	if baseRTL {
+		start := len(clusters)
+		for start > 0 {
+			c := clusters[start-1]
+			if c.width > 0 && w > 0 && w+c.width > maxWidth {
+				break
+			}
+			w += c.width
+			start--
+		}
+		return append([]styledCluster(nil), clusters[start:]...)
+	}
+	var res []styledCluster
 	for _, c := range clusters {
-		if w > 0 && w+c.width > maxWidth {
+		if c.width > 0 && w > 0 && w+c.width > maxWidth {
 			break
 		}
 		res = append(res, c)
@@ -1037,6 +1162,8 @@ func expandDisplayTabs(s string) string {
 
 // renderArabicStyledText transforms an already-sanitized multi-line string using a base
 // lipgloss.Style, wrapping to avail columns while preserving newlines and SGR styles.
+// Lines are <= avail except for the single indivisible wide cluster described on
+// renderArabicParagraphSpans.
 func renderArabicStyledText(sanitized string, style lipgloss.Style, hasStyle bool, avail int) []string {
 	if avail <= 0 {
 		avail = 1
@@ -1084,14 +1211,8 @@ func wrapClustersByWidthPlain(s string, maxWidth int) []string {
 	for _, sp := range spans {
 		runes := []rune(sp.text)
 		for i := 0; i < len(runes); {
-			var cb strings.Builder
-			cb.WriteRune(runes[i])
-			j := i + 1
-			for j < len(runes) && isClusterAttachRune(runes[j]) {
-				cb.WriteRune(runes[j])
-				j++
-			}
-			t := cb.String()
+			j := clusterRuneEnd(runes, i)
+			t := string(runes[i:j])
 			clusters = append(clusters, styledCluster{
 				text:  t,
 				sgr:   sp.sgr,
@@ -1256,21 +1377,23 @@ func splitByVisualWidthClusters(s string, maxWidth int) []string {
 		}
 
 		// Read one base rune plus any immediately following combining/attach runes.
-		_, size := utf8.DecodeRuneInString(s[i:])
+		r0, size := utf8.DecodeRuneInString(s[i:])
 		end := i + size
-		for end < len(s) {
-			if s[end] == 0x1b {
-				break
+		if !unicode.IsSpace(r0) {
+			for end < len(s) {
+				if s[end] == 0x1b {
+					break
+				}
+				nr, nsize := utf8.DecodeRuneInString(s[end:])
+				if !isClusterAttachRune(nr) {
+					break
+				}
+				end += nsize
 			}
-			nr, nsize := utf8.DecodeRuneInString(s[end:])
-			if !isClusterAttachRune(nr) {
-				break
-			}
-			end += nsize
 		}
 		cluster := s[i:end]
 		cw := lipgloss.Width(cluster)
-		if curWidth > 0 && curWidth+cw > maxWidth {
+		if cw > 0 && curWidth > 0 && curWidth+cw > maxWidth {
 			flush()
 		}
 		cur.WriteString(cluster)

@@ -102,21 +102,56 @@ jobs:
       - name: go race test (short)
         run: go test -race -short ./... -count=1 -p 2
 
-      # A skipped sandbox or go_verify-integration test is not a pass.
+      # The dev-bypass build weakens browser egress/sandbox checks and exists
+      # only for Termux/PRoot development. Its own tests must keep running so the
+      # tagged code does not rot, and the release artifacts below are checked to
+      # confirm they were built without the tag.
+      - name: go test (nbrowse_dev_bypass tag, test-only)
+        run: go test -tags nbrowse_dev_bypass ./internal/browser/... -count=1
+
+      # A skipped sandbox or go_verify-integration test is not a pass. Every test
+      # that proves a go_verify boundary must report PASS by name: a renamed,
+      # filtered-out or skipped test fails the job instead of passing silently.
       - name: prove isolation (fails on skip)
         run: |
           set -euo pipefail
           out="$(go test ./internal/sandbox/... ./internal/tools/... -count=1 -v \
-            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
+            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::isolation tests were skipped; bwrap or user namespaces are missing"
             exit 1
           fi
-          if ! grep -qE '^[[:space:]]*--- PASS: TestGoVerifySandboxHidesWorkspaceSecrets' <<<"$out"; then
-            echo "::error::the go_verify sandbox integration test did not run"
-            exit 1
-          fi
+          for name in \
+            TestGoVerifySandboxHidesWorkspaceSecrets \
+            TestGoVerifySandboxConfinesFilesystemPrivilegesAndEnvironment \
+            TestGoVerifySandboxEnforcesProcessLimit \
+            TestGoVerifySandboxEnforcesMemoryLimit \
+            TestGoVerifySandboxCancellationKillsTheWholeTree \
+            TestGoVerifyFailsClosedWhenBubblewrapDisappears \
+            TestLinuxSandboxProof; do
+            if ! grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out"; then
+              echo "::error::required isolation test did not pass: ${name}"
+              exit 1
+            fi
+          done
+
+      # Bounded active fuzzing. Plain `go test` only replays seed corpora.
+      # FuzzResolveSafePath needs ~30s just to gather its baseline coverage on a
+      # laptop-class machine, hence the longer budget.
+      - name: fuzz (bounded)
+        run: |
+          set -euo pipefail
+          go test ./internal/tools -run '^$' -fuzz '^FuzzResolveSafePath$' -fuzztime 90s
+          go test ./internal/tools -run '^$' -fuzz '^FuzzApplyEdit$' -fuzztime 20s
+          go test ./cmd/agent -run '^$' -fuzz '^FuzzArabicRenderInvariants$' -fuzztime 20s
+
+      - name: vet (android/arm64)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: android
+          GOARCH: arm64
+        run: go vet ./...
 
       # v1.10.0 is required: the x/tools v0.29 bundled with govulncheck v1.1.4
       # panics ("unexpected expr: *ast.KeyValueExpr") building SSA for
@@ -175,6 +210,37 @@ jobs:
           set -euo pipefail
           go build ./...
           go build -trimpath -ldflags="-s -w" -o "$DIST/nabdcoder-windows-amd64.exe" ./cmd/agent
+
+      - name: release binaries must not carry the dev-bypass build tag
+        run: |
+          set -euo pipefail
+          # `go version -m` prints the compiler's recorded build settings. The
+          # tag list is parsed as a comma-separated list, so only an exact
+          # nbrowse_dev_bypass entry counts, and a missing metadata block (for
+          # example a stripped or foreign file) is an error, not a pass.
+          checked=0
+          for bin in "$DIST"/*; do
+            [ -f "$bin" ] || continue
+            case "$bin" in *SHA256SUMS) continue ;; esac
+            meta="$(go version -m "$bin")"
+            grep -q $'\tbuild\t-compiler=' <<<"$meta" || { echo "::error::no build metadata in $bin"; exit 1; }
+            tags="$(sed -n 's/^[[:space:]]*build[[:space:]]-tags=//p' <<<"$meta" | tr ',' '\n')"
+            if grep -qx 'nbrowse_dev_bypass' <<<"$tags"; then
+              echo "::error::$bin was built with nbrowse_dev_bypass"
+              exit 1
+            fi
+            checked=$((checked + 1))
+          done
+          test "$checked" -ge 12
+          echo "checked $checked binaries"
+
+      - name: positive control, the tag check detects a tagged build
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -tags nbrowse_dev_bypass -o "${RUNNER_TEMP}/tagged-control" ./cmd/agent
+          tags="$(go version -m "${RUNNER_TEMP}/tagged-control" | sed -n 's/^[[:space:]]*build[[:space:]]-tags=//p' | tr ',' '\n')"
+          grep -qx 'nbrowse_dev_bypass' <<<"$tags"
+          rm -f "${RUNNER_TEMP}/tagged-control"
 
       # A partial build must never look complete: every expected output is
       # checked before the manifest is written, the manifest uses a fixed order
@@ -275,3 +341,28 @@ jobs:
 
       - name: go test
         run: go test ./... -count=1
+
+      # The Windows private-file policy is a security boundary: these tests
+      # must run and pass by name. Only the file-symlink case may skip (it needs
+      # Developer Mode or elevation); the elevated-token test must run on the
+      # elevated hosted runner.
+      - name: private-file policy must pass, not skip
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(go test ./internal/safefs ./cmd/agent -count=1 -v \
+            -run 'TestPrivatePolicy|TestNonPrivatePolicy|TestDACLPolicyFromSDDL|TestOwnerPolicyFromSDDL|TestOwnerOfNewlyCreatedFileIsAccepted|TestElevatedProcessCreatedFile|TestSavedKeyIsPrivate|TestRejectedKeyError|TestDocumentedManualMigration|TestWriteSecureFile' 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          skipped="$(grep -E '^[[:space:]]*--- SKIP' <<<"$out" | grep -vE 'TestPrivatePolicyRejectsFileSymlink' || true)"
+          if [ -n "$skipped" ]; then
+            echo "::error::unexpected skips in the private-file policy tests:"; echo "$skipped"; exit 1
+          fi
+          for name in TestPrivatePolicyRejectsBroadGroupRead TestPrivatePolicyRejectsArbitraryForeignPrincipal \
+                      TestPrivatePolicyRejectsHardLink TestPrivatePolicyRejectsReparsePointInPath \
+                      TestDACLPolicyFromSDDL TestOwnerPolicyFromSDDL TestElevatedProcessCreatedFile \
+                      TestDocumentedManualMigrationFixesRejectedKey TestWriteSecureFileReplacesExistingKeyAtomically; do
+            grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
+          done
+
+      - name: go test (nbrowse_dev_bypass tag, test-only)
+        run: go test -tags nbrowse_dev_bypass ./internal/browser/... -count=1

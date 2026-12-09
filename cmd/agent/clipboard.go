@@ -501,11 +501,12 @@ func copyToClipboard(ctx context.Context, text string, env systemEnv, runCmd cmd
 	}
 
 	var lastLocalTool string
-	var lastLocalErr error
+	var fatalLocalTool string
+	var fatalLocalErr error
 
 	// Helper for local tool invocation
 	tryLocal := func(prog string, args ...string) (clipboardResult, bool) {
-		if totalCtx.Err() != nil {
+		if totalCtx.Err() != nil || fatalLocalErr != nil {
 			return clipboardResult{}, false
 		}
 		var err error
@@ -523,7 +524,10 @@ func copyToClipboard(ctx context.Context, text string, env systemEnv, runCmd cmd
 			}, true
 		}
 		lastLocalTool = prog
-		lastLocalErr = err
+		if errors.Is(err, exec.ErrWaitDelay) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			fatalLocalTool = prog
+			fatalLocalErr = err
+		}
 		return clipboardResult{}, false
 	}
 
@@ -574,7 +578,10 @@ func copyToClipboard(ctx context.Context, text string, env systemEnv, runCmd cmd
 				}, nil
 			} else {
 				lastLocalTool = "Win32 CF_UNICODETEXT"
-				lastLocalErr = err
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					fatalLocalTool = lastLocalTool
+					fatalLocalErr = err
+				}
 			}
 		}
 	}
@@ -587,8 +594,11 @@ func copyToClipboard(ctx context.Context, text string, env systemEnv, runCmd cmd
 		}
 		return clipboardResult{}, err
 	}
-	if lastLocalErr != nil && errors.Is(lastLocalErr, exec.ErrWaitDelay) {
-		return clipboardResult{}, fmt.Errorf("%s hung holding clipboard pipe open: %w", lastLocalTool, lastLocalErr)
+	if fatalLocalErr != nil {
+		if errors.Is(fatalLocalErr, exec.ErrWaitDelay) {
+			return clipboardResult{}, fmt.Errorf("%s hung holding clipboard pipe open: %w", fatalLocalTool, fatalLocalErr)
+		}
+		return clipboardResult{}, fmt.Errorf("%s timed out or cancelled: %w", fatalLocalTool, fatalLocalErr)
 	}
 
 	// 5. OSC 52 Fallback if not already attempted or if local tools failed cleanly

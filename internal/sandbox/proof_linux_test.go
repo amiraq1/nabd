@@ -170,3 +170,94 @@ func TestProofDoesNotTouchUserWorkspace(t *testing.T) {
 		t.Fatalf("probe wrote outside its sandbox: %v", err)
 	}
 }
+
+func TestLinuxSandboxLocksIntermediateParentsReadOnly(t *testing.T) {
+	b := requireBwrap(t)
+	setupHelpers(t)
+
+	workspace := t.TempDir()
+	srcFile := filepath.Join(workspace, "ro_probe.go")
+	src := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	for _, roPath := range []string{"/nabd-ro-test", "/nabd/ro-test"} {
+		if err := os.WriteFile(roPath, []byte("x"), 0o600); err == nil {
+			fmt.Fprintf(os.Stderr, "expected read-only failure writing %s\n", roPath)
+			os.Exit(1)
+		}
+	}
+	if _, err := os.Stat("/usr"); err == nil {
+		if err := os.WriteFile("/usr/ro-test", []byte("x"), 0o600); err == nil {
+			fmt.Fprintln(os.Stderr, "expected read-only failure writing /usr/ro-test")
+			os.Exit(1)
+		}
+		if err := os.Chmod("/usr", 0o777); err == nil {
+			fmt.Fprintln(os.Stderr, "expected read-only failure chmod /usr")
+			os.Exit(1)
+		}
+	}
+	if err := os.WriteFile("/tmp/ok-test", []byte("ok"), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "expected /tmp writable: %v\n", err)
+		os.Exit(1)
+	}
+	if os.Getenv("EXPECT_WS_RW") == "1" {
+		if err := os.WriteFile("/workspace/ws-ok", []byte("ok"), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "expected /workspace writable: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		if err := os.WriteFile("/workspace/ws-ro-fail", []byte("x"), 0o600); err == nil {
+			fmt.Fprintln(os.Stderr, "expected /workspace read-only when WritableWorkspace=false")
+			os.Exit(1)
+		}
+	}
+}
+`
+	if err := os.WriteFile(srcFile, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(t.TempDir(), "ro_probe")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", binPath, srcFile)
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build ro_probe: %v: %s", err, out)
+	}
+
+	var extra []string
+	if _, err := os.Stat("/usr/bin"); err == nil {
+		// Binding a child directory under /usr forces bwrap to synthesize /usr
+		// on the root tmpfs before --remount-ro / runs.
+		extra = append(extra, "/usr/bin")
+	}
+
+	for _, writable := range []bool{false, true} {
+		ws := t.TempDir()
+		env := []string{"HOME=/tmp", "EXPECT_WS_RW=0"}
+		if writable {
+			env = []string{"HOME=/tmp", "EXPECT_WS_RW=1"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd, err := b.Wrap(ctx, Profile{
+			WorkDir:            ws,
+			WritableWorkspace:  writable,
+			ExtraReadonlyBinds: extra,
+			Env:                env,
+			MemoryLimitBytes:   proofMemory,
+			ProcessLimit:       proofProcesses,
+		}, binPath)
+		if err != nil {
+			cancel()
+			t.Fatalf("Wrap(writable=%v): %v", writable, err)
+		}
+		out, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			t.Fatalf("sandbox ro_probe (writable=%v) failed: %v\n%s", writable, runErr, out)
+		}
+	}
+}

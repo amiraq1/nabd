@@ -328,23 +328,18 @@ func TestArabicGoldenInvariantsAndPreservation(t *testing.T) {
 	}
 }
 
-func countNonZeroClustersForTest(s string) (total int, nonZero int) {
+func countNonZeroClustersForTest(s string) (total int, nonZero int, nonZeroWidth int) {
 	runes := []rune(s)
 	for i := 0; i < len(runes); {
-		var cb strings.Builder
-		cb.WriteRune(runes[i])
-		j := i + 1
-		for j < len(runes) && isClusterAttachRune(runes[j]) {
-			cb.WriteRune(runes[j])
-			j++
-		}
+		j := clusterRuneEnd(runes, i)
 		total++
-		if lipgloss.Width(cb.String()) > 0 {
+		if cw := lipgloss.Width(string(runes[i:j])); cw > 0 {
 			nonZero++
+			nonZeroWidth += cw
 		}
 		i = j
 	}
-	return total, nonZero
+	return total, nonZero, nonZeroWidth
 }
 
 func assertWrappedLineWidthInvariant(t *testing.T, line string, width int, contextLabel string) {
@@ -354,9 +349,10 @@ func assertWrappedLineWidthInvariant(t *testing.T, line string, width int, conte
 		return
 	}
 	plain := stripTestANSI(line)
-	_, nonZero := countNonZeroClustersForTest(plain)
-	if nonZero != 1 {
-		t.Fatalf("%s: line exceeded width %d (got %d) with %d non-zero clusters: %q", contextLabel, width, w, nonZero, plain)
+	_, nonZero, nonZeroWidth := countNonZeroClustersForTest(plain)
+	if nonZero != 1 || nonZeroWidth != w {
+		t.Fatalf("%s: line exceeded width %d (got %d) with %d non-zero clusters (sum=%d, widths=%v): %q",
+			contextLabel, width, w, nonZero, nonZeroWidth, displayClusterWidths(plain), plain)
 	}
 }
 
@@ -372,11 +368,21 @@ func FuzzArabicRenderInvariants(f *testing.F) {
 		"مرحبا\tعالم\x1b[3",
 		"\x1b[31mنص\x1b[0m\u202Eabc\u009b",
 		"🎉 مرحبا 漢字",
+		"a\n\u0300乹",
+		"\u0300乹",
+		"a \u0300乹",
+		"ا \u064E乹",
+		"a\n\u180e乹",
+		"a \u2061乹",
+		"👍🏽",
 	}
 	for _, s := range seeds {
 		f.Add(s, 24)
 		f.Add(s, 1)
 	}
+	// Minimized case from CI: a two-column ideograph at the smallest width.
+	f.Add("乹", 1)
+	f.Add("乹乹", 1)
 	f.Fuzz(func(t *testing.T, raw string, width int) {
 		if width < 1 {
 			width = 1

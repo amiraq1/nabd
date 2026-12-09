@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -38,6 +39,12 @@ type OpenAIClient struct {
 	resolver    loopbackResolver
 	sleep       func(context.Context, time.Duration) error
 	backoffBase time.Duration
+
+	// Streaming state (see openai_stream.go).
+	streamHTTP     *http.Client
+	streamMaxTotal time.Duration
+	noStream       atomic.Bool
+	noUsageOpt     atomic.Bool
 }
 
 func NewOpenAIClient(cfg Config) *OpenAIClient {
@@ -63,6 +70,7 @@ func NewOpenAIClient(cfg Config) *OpenAIClient {
 		backoffBase: 500 * time.Millisecond,
 	}
 	c.httpClient = newLLMHTTPClient(cfg.BaseURL, cfg.Timeout, func() loopbackResolver { return c.resolver })
+	c.streamHTTP = newStreamHTTPClient(cfg.BaseURL, cfg.Timeout, func() loopbackResolver { return c.resolver })
 	return c
 }
 
@@ -141,6 +149,13 @@ func validateBaseURL(raw string) error {
 }
 
 func (c *OpenAIClient) encode(req Request) ([]byte, error) {
+	return c.encodePayload(req, nil)
+}
+
+// encodePayload builds the request body. extra keys (stream flags) are merged
+// in without touching messages or tools, so the prompt prefix is identical to
+// the non-streaming request.
+func (c *OpenAIClient) encodePayload(req Request, extra map[string]any) ([]byte, error) {
 	payload := map[string]any{
 		"model":       c.cfg.Model,
 		"messages":    req.Messages,
@@ -149,6 +164,9 @@ func (c *OpenAIClient) encode(req Request) ([]byte, error) {
 	}
 	if len(req.Tools) > 0 {
 		payload["tools"] = req.Tools
+	}
+	for k, v := range extra {
+		payload[k] = v
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -463,29 +481,8 @@ func parseResponse(data []byte) (*Response, error) {
 	if msg.Role != "assistant" {
 		return nil, fmt.Errorf("response message role must be assistant")
 	}
-	if len(msg.ToolCalls) > maxToolCalls {
-		return nil, fmt.Errorf("too many tool calls in one response (limit %d)", maxToolCalls)
-	}
-	ids := make(map[string]struct{}, len(msg.ToolCalls))
-	for i := range msg.ToolCalls {
-		call := &msg.ToolCalls[i]
-		if call.ID == "" {
-			call.ID = newCallID(i)
-		}
-		if _, exists := ids[call.ID]; exists {
-			return nil, fmt.Errorf("response contains duplicate tool call IDs")
-		}
-		ids[call.ID] = struct{}{}
-		if call.Type == "" {
-			call.Type = "function"
-		}
-		if call.Type != "function" || strings.TrimSpace(call.Function.Name) == "" {
-			return nil, fmt.Errorf("response contains invalid tool call")
-		}
-		var args map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil || args == nil {
-			return nil, fmt.Errorf("tool call arguments must be a JSON object")
-		}
+	if err := normalizeToolCalls(msg.ToolCalls); err != nil {
+		return nil, err
 	}
 	return &Response{Message: msg, FinishReason: choice.FinishReason, Usage: parseOpenAIUsage(result.Usage)}, nil
 }
@@ -560,4 +557,36 @@ func clipText(s string, n int) string {
 		cut--
 	}
 	return s[:cut] + "..."
+}
+
+// normalizeToolCalls validates tool calls in place: it enforces the call
+// limit, fills missing IDs and types, rejects duplicate IDs, invalid calls and
+// arguments that are not a JSON object. Streaming and non-streaming replies
+// share it so both accept exactly the same tool calls.
+func normalizeToolCalls(calls []ToolCall) error {
+	if len(calls) > maxToolCalls {
+		return fmt.Errorf("too many tool calls in one response (limit %d)", maxToolCalls)
+	}
+	ids := make(map[string]struct{}, len(calls))
+	for i := range calls {
+		call := &calls[i]
+		if call.ID == "" {
+			call.ID = newCallID(i)
+		}
+		if _, exists := ids[call.ID]; exists {
+			return fmt.Errorf("response contains duplicate tool call IDs")
+		}
+		ids[call.ID] = struct{}{}
+		if call.Type == "" {
+			call.Type = "function"
+		}
+		if call.Type != "function" || strings.TrimSpace(call.Function.Name) == "" {
+			return fmt.Errorf("response contains invalid tool call")
+		}
+		var args map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil || args == nil {
+			return fmt.Errorf("tool call arguments must be a JSON object")
+		}
+	}
+	return nil
 }

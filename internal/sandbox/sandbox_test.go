@@ -130,10 +130,16 @@ func TestBuildBwrapArgsIncludesNewSessionAndWorkspaceMasks(t *testing.T) {
 		"--tmpfs\x00/workspace/.nabd",
 		"--ro-bind\x00/dev/null\x00/workspace/.env",
 		"--ro-bind\x00/dev/null\x00/workspace/keys/api.key",
+		"--remount-ro\x00/",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing expected bwrap sequence %q in %v", want, args)
 		}
+	}
+	remountIdx := strings.Index(joined, "--remount-ro\x00/")
+	maskIdx := strings.Index(joined, "--ro-bind\x00/dev/null\x00/workspace/keys/api.key")
+	if remountIdx <= maskIdx {
+		t.Errorf("expected --remount-ro / after mounts and workspace masks in %v", args)
 	}
 }
 

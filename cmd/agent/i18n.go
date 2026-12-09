@@ -99,6 +99,9 @@ const (
 	// Footer & status strings
 	msgStatusReady               uiMsgKey = "status.ready"
 	msgStatusThinking            uiMsgKey = "status.thinking"
+	msgStatusStreaming           uiMsgKey = "status.streaming"
+	msgStreamFallbackNotice      uiMsgKey = "local.stream_fallback"
+	msgStreamPartial             uiMsgKey = "local.stream_partial"
 	msgStatusAnalyzing           uiMsgKey = "status.analyzing"
 	msgStatusError               uiMsgKey = "status.error"
 	msgStatusCancelled           uiMsgKey = "status.cancelled"
@@ -354,6 +357,9 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 
 		msgStatusReady:               "Ready",
 		msgStatusThinking:            "Thinking...",
+		msgStatusStreaming:           "Receiving reply... %d chars",
+		msgStreamFallbackNotice:      "The provider rejected streaming. This reply used the non-streaming mode, and streaming is turned off for the rest of this session.",
+		msgStreamPartial:             "Partial reply (the stream was interrupted; this text was not saved to the model context):\n%s",
 		msgStatusAnalyzing:           "Analyzing results...",
 		msgStatusError:               "Error",
 		msgStatusCancelled:           "Cancelled by user",
@@ -600,6 +606,9 @@ var uiCatalog = map[uiLang]map[uiMsgKey]string{
 
 		msgStatusReady:               "جاهز",
 		msgStatusThinking:            "يفكّر...",
+		msgStatusStreaming:           "يستقبل الرد... %d حرفاً",
+		msgStreamFallbackNotice:      "رفض المزوّد البث. استُخدم الوضع غير المتدفق لهذا الرد، وتم إيقاف البث لبقية هذه الجلسة.",
+		msgStreamPartial:             "رد جزئي (انقطع البث؛ لم يُحفظ هذا النص في سياق النموذج):\n%s",
 		msgStatusAnalyzing:           "يحلّل النتائج...",
 		msgStatusError:               "خطأ",
 		msgStatusCancelled:           "ألغاه المستخدم",

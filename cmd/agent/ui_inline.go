@@ -407,6 +407,11 @@ func (m *uiModel) inlineView() string {
 		return b.String()
 	}
 
+	if m.streamActive() {
+		if preview := m.inlineStreamPreview(width); preview != "" {
+			b.WriteString(preview + "\n")
+		}
+	}
 	boxWidth := max(10, width-2)
 	inputView := m.renderComposerInputView(boxWidth)
 	if m.palette.open {
