@@ -202,7 +202,7 @@ func ConfigFromEnv() (Config, error) {
 	if apiKeyVal != "" && apiKeyFile != "" {
 		errs = append(errs, errors.New("both NABD_API_KEY and NABD_API_KEY_FILE are set; specify only one"))
 	} else if apiKeyFile != "" {
-		key, err := readAPIKeyFile(apiKeyFile)
+		key, err := readAPIKeyFileNamed("NABD_API_KEY_FILE", apiKeyFile)
 		if err != nil {
 			errs = append(errs, err)
 		} else {
@@ -220,7 +220,7 @@ func ConfigFromEnv() (Config, error) {
 	if geminiKeyVal != "" && geminiKeyFile != "" {
 		errs = append(errs, errors.New("both NABD_GEMINI_API_KEY and NABD_GEMINI_API_KEY_FILE are set; specify only one"))
 	} else if geminiKeyFile != "" {
-		key, err := readAPIKeyFile(geminiKeyFile)
+		key, err := readAPIKeyFileNamed("NABD_GEMINI_API_KEY_FILE", geminiKeyFile)
 		if err != nil {
 			errs = append(errs, err)
 		} else {
@@ -365,6 +365,13 @@ func NewClient(cfg Config) (Client, error) {
 }
 
 func readAPIKeyFile(path string) (string, error) {
+	return readAPIKeyFileNamed("NABD_API_KEY_FILE", path)
+}
+
+func readAPIKeyFileNamed(envName, path string) (string, error) {
+	if envName == "" {
+		envName = "NABD_API_KEY_FILE"
+	}
 	data, _, err := safefs.ReadFileNoFollow(path, safefs.OpenPolicy{
 		MaxBytes:          4096,
 		RequireOwner:      true,
@@ -374,17 +381,23 @@ func readAPIKeyFile(path string) (string, error) {
 	if err != nil {
 		switch {
 		case errors.Is(err, safefs.ErrSymlink):
-			return "", fmt.Errorf("NABD_API_KEY_FILE cannot be a symlink: %s", path)
+			return "", fmt.Errorf("%s cannot be a symlink (%w): %s", envName, err, path)
 		case errors.Is(err, safefs.ErrNotRegularFile), errors.Is(err, safefs.ErrNotDirectory):
-			return "", fmt.Errorf("NABD_API_KEY_FILE must be a regular file: %s", path)
+			return "", fmt.Errorf("%s must be a regular file (%w): %s", envName, err, path)
 		case errors.Is(err, safefs.ErrTooLarge):
-			return "", fmt.Errorf("NABD_API_KEY_FILE exceeds maximum size of 4KiB (%w)", err)
+			return "", fmt.Errorf("%s exceeds maximum size of 4KiB (%w)", envName, err)
 		case errors.Is(err, safefs.ErrPermission):
-			return "", fmt.Errorf("NABD_API_KEY_FILE permissions are too open (must be 0600 or less): %w\nTo fix: %s", err, safefs.PermissionHint(path))
+			return "", fmt.Errorf(
+				"%s permissions are too open (must be 0600 or less): %w\nTo fix: %s",
+				envName, err, safefs.PermissionHint(path),
+			)
 		case errors.Is(err, safefs.ErrOwner):
-			return "", fmt.Errorf("NABD_API_KEY_FILE owner invalid: %w\nTo fix: %s", err, safefs.PermissionHint(path))
+			return "", fmt.Errorf(
+				"%s owner invalid: %w\nTo fix: %s",
+				envName, err, safefs.PermissionHint(path),
+			)
 		default:
-			return "", fmt.Errorf("read NABD_API_KEY_FILE: %w", err)
+			return "", fmt.Errorf("read %s: %w", envName, err)
 		}
 	}
 	s := strings.TrimRight(string(data), "\r\n")
@@ -522,7 +535,7 @@ func dialVerifiedLoopback(
 ) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid address %q: %v", errNonLoopbackAddress, addr, err)
+		return nil, fmt.Errorf("%w: invalid address %q: %w", errNonLoopbackAddress, addr, err)
 	}
 	if host == "" {
 		return nil, fmt.Errorf("%w: empty host", errNonLoopbackAddress)
@@ -540,7 +553,7 @@ func dialVerifiedLoopback(
 	}
 	ips, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("%w: resolve %q: %v", errNonLoopbackAddress, host, err)
+		return nil, fmt.Errorf("%w: resolve %q: %w", errNonLoopbackAddress, host, err)
 	}
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("%w: no addresses resolved for %q", errNonLoopbackAddress, host)

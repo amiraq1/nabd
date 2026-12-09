@@ -92,8 +92,5 @@ func (l *processLock) close() error {
 	err := windows.UnlockFileEx(windows.Handle(l.file.Fd()), 0, 1, 0, &overlapped)
 	closeErr := l.file.Close()
 	l.file = nil
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return errors.Join(err, closeErr)
 }

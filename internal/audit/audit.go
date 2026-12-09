@@ -53,6 +53,7 @@ const (
 	defaultLockWait    = 10 * time.Second
 	lockRetryInterval  = 10 * time.Millisecond
 	maxAppendVerifyLen = 32 << 20
+	maxAuditLineBytes  = 1 << 20
 )
 
 // Event is one JSON line in the audit log.
@@ -192,7 +193,7 @@ func openWithLimits(root *os.Root, maxBytes int64, maxArchives int) (*Log, error
 	return l, nil
 }
 
-func (l *Log) loadChain() error {
+func (l *Log) loadChain() (err error) {
 	exists, err := l.hasAuditArtifacts()
 	if err != nil {
 		return err
@@ -206,7 +207,11 @@ func (l *Log) loadChain() error {
 	if err != nil {
 		return err
 	}
-	defer lock.close()
+	defer func() {
+		if closeErr := lock.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
 	// Re-check after acquiring lock in case another process removed artifacts
 	// before Open acquired .nabd/audit.lock.
@@ -693,7 +698,10 @@ func (l *Log) scanFrom(f *os.File, start int64, baseHash string, baseSeq uint64,
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, start, end-start), 64<<10)
 	pos := start
 	for {
-		raw, readErr := reader.ReadBytes('\n')
+		raw, readErr := readBoundedAuditLine(reader, maxAuditLineBytes)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return chainState{}, fmt.Errorf("audit: scan chain at offset %d: %w", pos, readErr)
+		}
 		if len(raw) > 0 {
 			complete := raw[len(raw)-1] == '\n'
 			line := raw
@@ -738,6 +746,25 @@ func (l *Log) scanFrom(f *os.File, start int64, baseHash string, baseSeq uint64,
 		}
 	}
 	return state, nil
+}
+
+func readBoundedAuditLine(r *bufio.Reader, maxLen int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxLen {
+				return nil, fmt.Errorf("audit event line exceeds %d-byte limit", maxLen)
+			}
+			buf = append(buf, frag...)
+		}
+		if err == nil {
+			return buf, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, err
+		}
+	}
 }
 
 func (l *Log) validateEventPolicy(event Event, seq uint64) error {
@@ -1233,7 +1260,7 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 		if !info.ModTime().Equal(l.anchor.modTime) {
 			// Metadata changed without a size change: a prefix may have been
 			// rewritten. Re-verify the whole active file from its base.
-			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, false)
+			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, true)
 			if err != nil {
 				return err
 			}
@@ -1249,7 +1276,7 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 			if err := verifyTailAtOffset(f, l.anchor.offset, l.anchor.tail); err != nil {
 				// A trailing blank line or a rewritten tail invalidates the fast
 				// path; re-verify the active file before deciding to fail.
-				state, scanErr := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, false)
+				state, scanErr := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, true)
 				if scanErr != nil {
 					return scanErr
 				}

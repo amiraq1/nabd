@@ -228,7 +228,9 @@ func (c *GeminiClient) encode(req Request) ([]byte, error) {
 			for _, tc := range msg.ToolCalls {
 				var argsMap map[string]any
 				if tc.Function.Arguments != "" {
-					_ = json.Unmarshal([]byte(tc.Function.Arguments), &argsMap)
+					if err := json.Unmarshal([]byte(tc.Function.Arguments), &argsMap); err != nil {
+						return nil, fmt.Errorf("gemini encode tool call %q arguments: %w", tc.Function.Name, err)
+					}
 				}
 				if argsMap == nil {
 					argsMap = make(map[string]any)
@@ -432,9 +434,13 @@ func parseGeminiResponse(data []byte) (*Response, error) {
 			if len(toolCalls) >= maxToolCalls {
 				return nil, fmt.Errorf("too many tool calls in one response (limit %d)", maxToolCalls)
 			}
-			argsBytes, err := json.Marshal(part.FunctionCall.Args)
-			if err != nil {
-				argsBytes = []byte("{}")
+			argsBytes := []byte("{}")
+			if part.FunctionCall.Args != nil {
+				var err error
+				argsBytes, err = json.Marshal(part.FunctionCall.Args)
+				if err != nil {
+					return nil, fmt.Errorf("gemini response invalid tool call %q args: %w", part.FunctionCall.Name, err)
+				}
 			}
 			callID := newCallID(i)
 			tc := ToolCall{

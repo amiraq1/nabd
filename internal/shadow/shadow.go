@@ -116,6 +116,9 @@ func (s *Store) StartRetention(ctx context.Context, interval time.Duration) {
 	if s == nil || interval <= 0 {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		s.retentionMu.Lock()
 		prev := s.retention
@@ -149,6 +152,7 @@ func (s *Store) StartRetention(ctx context.Context, interval time.Duration) {
 
 func (s *Store) runRetentionLoop(runCtx context.Context, interval time.Duration, state *retentionState) {
 	defer state.wg.Done()
+	defer state.stop()
 	defer close(state.done)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -275,12 +279,9 @@ func (s *Store) Backup(relPath string, original []byte, mode os.FileMode, update
 	if len(meta) > maxMetadataBytes {
 		return Entry{}, fmt.Errorf("shadow: metadata too large")
 	}
-	used, err := s.diskUsageLocked()
-	if err != nil {
+	incomingBytes := int64(len(original)) + int64(len(meta))
+	if err := s.ensureQuotaForNewBackupLocked(now, incomingBytes); err != nil {
 		return Entry{}, err
-	}
-	if used+int64(len(original))+int64(len(meta)) > maxTotalBytes {
-		return Entry{}, fmt.Errorf("shadow: total backup quota exceeded")
 	}
 
 	if err := s.writeNewLocked(backupName(entry.ID), original); err != nil {
@@ -298,7 +299,7 @@ func (s *Store) Backup(relPath string, original []byte, mode os.FileMode, update
 		return Entry{}, err
 	}
 
-	_ = s.cleanupLocked(now)
+	_ = s.prunePathLocked(relPath, now)
 	return entry, nil
 }
 
@@ -440,46 +441,6 @@ func (s *Store) listLocked() ([]Entry, error) {
 	return entries, nil
 }
 
-// diskUsageLocked includes orphaned files and fails closed on unexpected types.
-// The mutex protects writers in this Store; other processes are not coordinated.
-func (s *Store) diskUsageLocked() (int64, error) {
-	f, err := s.root.Open(baseDir)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	var total int64
-	count := 0
-	for {
-		entries, readErr := f.ReadDir(128)
-		for _, entry := range entries {
-			count++
-			if count > maxStoreEntries {
-				return 0, fmt.Errorf("shadow: quota scan entry limit exceeded")
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return 0, err
-			}
-			if !info.Mode().IsRegular() {
-				return 0, fmt.Errorf("shadow: unexpected non-regular store entry")
-			}
-			total += info.Size()
-			if total > maxTotalBytes {
-				return 0, fmt.Errorf("shadow: total backup quota exceeded")
-			}
-		}
-		if readErr == io.EOF {
-			return total, nil
-		}
-		if readErr != nil {
-			return 0, readErr
-		}
-		if len(entries) == 0 {
-			return total, nil
-		}
-	}
-}
 func (s *Store) readLimited(name string, limit int64) ([]byte, error) {
 	f, err := s.root.Open(name)
 	if err != nil {
@@ -582,6 +543,191 @@ func (s *Store) pruneLocked(now time.Time) error {
 		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	return cleanupErr
+}
+
+// ensureQuotaForNewBackupLocked verifies total bytes and entry counts stay within
+// store quotas before writing a new backup, evicting oldest entries across all
+// paths if needed rather than wedging the store.
+func (s *Store) ensureQuotaForNewBackupLocked(now time.Time, incomingBytes int64) error {
+	if incomingBytes < 0 {
+		return fmt.Errorf("shadow: invalid backup size")
+	}
+	if incomingBytes > maxTotalBytes {
+		return fmt.Errorf("shadow: total backup quota exceeded")
+	}
+	if maxStoreEntries < 2 {
+		return fmt.Errorf("shadow: quota scan entry limit exceeded")
+	}
+	used, fileCount, err := s.diskUsageAndCountLocked()
+	if err != nil {
+		return err
+	}
+	if used+incomingBytes <= maxTotalBytes && fileCount+2 <= maxStoreEntries {
+		return nil
+	}
+
+	entries, err := s.listLocked()
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
+			return entries[i].ID < entries[j].ID
+		}
+		return entries[i].CreatedAt.Before(entries[j].CreatedAt)
+	})
+
+	// Fail-before-evict: verify that evicting all indexed entries would make
+	// enough space/headroom before deleting any valid existing backups.
+	type entryUsage struct {
+		entry    Entry
+		bakSize  int64
+		metaSize int64
+	}
+	candidates := make([]entryUsage, len(entries))
+	var evictableBytes int64
+	var evictableFiles int
+	for i, entry := range entries {
+		bakSize := s.regularSizeLocked(backupName(entry.ID))
+		metaSize := s.regularSizeLocked(metaName(entry.ID))
+		candidates[i] = entryUsage{entry: entry, bakSize: bakSize, metaSize: metaSize}
+		if bakSize >= 0 {
+			evictableBytes += bakSize
+			evictableFiles++
+		}
+		if metaSize >= 0 {
+			evictableBytes += metaSize
+			evictableFiles++
+		}
+	}
+	if (used-evictableBytes)+incomingBytes > maxTotalBytes {
+		return fmt.Errorf("shadow: total backup quota exceeded")
+	}
+	if (fileCount-evictableFiles)+2 > maxStoreEntries {
+		return fmt.Errorf("shadow: quota scan entry limit exceeded")
+	}
+
+	var evictErr error
+	for _, cand := range candidates {
+		if used+incomingBytes <= maxTotalBytes && fileCount+2 <= maxStoreEntries {
+			break
+		}
+		if err := s.removeLocked(backupName(cand.entry.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			evictErr = errors.Join(evictErr, fmt.Errorf("shadow: evict backup for entry %s: %w", cand.entry.ID, err))
+			continue
+		}
+		if cand.bakSize >= 0 {
+			used -= cand.bakSize
+			fileCount--
+		}
+		if err := s.removeLocked(metaName(cand.entry.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			evictErr = errors.Join(evictErr, fmt.Errorf("shadow: evict metadata for entry %s: %w", cand.entry.ID, err))
+			continue
+		}
+		if cand.metaSize >= 0 {
+			used -= cand.metaSize
+			fileCount--
+		}
+	}
+	if syncErr := s.syncStoreDirLocked(); syncErr != nil {
+		evictErr = errors.Join(evictErr, syncErr)
+	}
+	if evictErr != nil {
+		return evictErr
+	}
+	if used+incomingBytes > maxTotalBytes {
+		return fmt.Errorf("shadow: total backup quota exceeded")
+	}
+	if fileCount+2 > maxStoreEntries {
+		return fmt.Errorf("shadow: quota scan entry limit exceeded")
+	}
+	return nil
+}
+
+func (s *Store) regularSizeLocked(name string) int64 {
+	info, err := s.root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return -1
+	}
+	return info.Size()
+}
+
+// prunePathLocked enforces the per-path retention cap for relPath right after a
+// new Backup lands, without rescanning unrelated paths.
+func (s *Store) prunePathLocked(relPath string, now time.Time) error {
+	entries, err := s.listLocked()
+	if err != nil {
+		return err
+	}
+	var group []Entry
+	for _, e := range entries {
+		if e.Path == relPath {
+			group = append(group, e)
+		}
+	}
+	sort.Slice(group, func(i, j int) bool {
+		if group[i].CreatedAt.Equal(group[j].CreatedAt) {
+			return group[i].ID > group[j].ID
+		}
+		return group[i].CreatedAt.After(group[j].CreatedAt)
+	})
+	var cleanupErr error
+	removedAny := false
+	for i, entry := range group {
+		if i < maxPerPath && now.Sub(entry.CreatedAt) <= retention {
+			continue
+		}
+		if err := s.removeLocked(backupName(entry.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("shadow: remove backup for entry %s: %w", entry.ID, err))
+			continue
+		}
+		removedAny = true
+		if err := s.removeLocked(metaName(entry.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("shadow: remove metadata for entry %s: %w", entry.ID, err))
+		}
+	}
+	if removedAny {
+		if syncErr := s.syncStoreDirLocked(); syncErr != nil {
+			cleanupErr = errors.Join(cleanupErr, syncErr)
+		}
+	}
+	return cleanupErr
+}
+
+func (s *Store) diskUsageAndCountLocked() (int64, int, error) {
+	f, err := s.root.Open(baseDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	var total int64
+	count := 0
+	for {
+		entries, readErr := f.ReadDir(128)
+		for _, entry := range entries {
+			count++
+			if count > maxStoreEntries {
+				return 0, count, fmt.Errorf("shadow: quota scan entry limit exceeded")
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return 0, count, err
+			}
+			if !info.Mode().IsRegular() {
+				return 0, count, fmt.Errorf("shadow: unexpected non-regular store entry")
+			}
+			total += info.Size()
+		}
+		if readErr == io.EOF {
+			return total, count, nil
+		}
+		if readErr != nil {
+			return 0, count, readErr
+		}
+		if len(entries) == 0 {
+			return total, count, nil
+		}
+	}
 }
 
 // sweepOrphansLocked removes store files that cannot belong to a usable entry:

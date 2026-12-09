@@ -47,19 +47,22 @@ func main() {
 		fail("%v", err)
 	}
 	expectMem, err := strconv.ParseUint(os.Getenv("EXPECT_MEM"), 10, 64)
-	if err != nil {
+	if err != nil || expectMem == 0 {
 		fail("missing expected memory limit")
 	}
 	expectProcs, err := strconv.ParseUint(os.Getenv("EXPECT_PROCS"), 10, 64)
-	if err != nil {
+	if err != nil || expectProcs == 0 {
 		fail("missing expected process limit")
 	}
 	var rl unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_AS, &rl); err != nil || rl.Cur != expectMem {
-		fail("RLIMIT_AS is %d, want %d (err=%v)", rl.Cur, expectMem, err)
+	if err := unix.Getrlimit(unix.RLIMIT_AS, &rl); err != nil || rl.Cur != expectMem || rl.Max != expectMem {
+		fail("RLIMIT_AS is cur=%d max=%d, want %d (err=%v)", rl.Cur, rl.Max, expectMem, err)
 	}
-	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &rl); err != nil || rl.Cur != expectProcs {
-		fail("RLIMIT_NPROC is %d, want %d (err=%v)", rl.Cur, expectProcs, err)
+	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &rl); err != nil || rl.Cur != expectProcs || rl.Max != expectProcs {
+		fail("RLIMIT_NPROC is cur=%d max=%d, want %d (err=%v)", rl.Cur, rl.Max, expectProcs, err)
+	}
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &rl); err != nil || rl.Cur != 0 || rl.Max != 0 {
+		fail("RLIMIT_CORE is cur=%d max=%d, want 0 (err=%v)", rl.Cur, rl.Max, err)
 	}
 	fmt.Println("sandbox-proof-ok")
 }

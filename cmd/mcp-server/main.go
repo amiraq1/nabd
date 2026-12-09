@@ -98,7 +98,10 @@ func makeHandler(reg *tools.Registry, name string) server.ToolHandlerFunc {
 		if isMCPDeniedTool(reg, name) {
 			return mcp.NewToolResultError("tool requires approval or is unavailable via MCP"), nil
 		}
-		args, _ := json.Marshal(request.GetArguments())
+		args, err := json.Marshal(request.GetArguments())
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid tool arguments: %v", err)), nil
+		}
 		result := reg.Run(ctx, name, args)
 		return mcp.NewToolResultText(result), nil
 	}

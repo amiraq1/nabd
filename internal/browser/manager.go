@@ -557,6 +557,17 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	if err != nil {
 		return SessionInfo{}, err
 	}
+	if sess == nil {
+		return SessionInfo{}, errors.New("browser: session backend unavailable")
+	}
+	if strings.TrimSpace(sess.ID()) == "" {
+		_ = sess.Close()
+		return SessionInfo{}, errors.New("browser: session ID is empty")
+	}
+	if ctrl == nil {
+		_ = sess.Close()
+		return SessionInfo{}, errors.New("browser: session control unavailable")
+	}
 	h := &session{session: sess, control: ctrl}
 
 	m.mu.Lock()
@@ -564,6 +575,16 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 		m.mu.Unlock()
 		_ = sess.Close()
 		return SessionInfo{}, ErrClosed
+	}
+	if len(m.sessions) >= maxSessions {
+		m.mu.Unlock()
+		_ = sess.Close()
+		return SessionInfo{}, fmt.Errorf("browser: too many open sessions (limit %d); close one with browser_close", maxSessions)
+	}
+	if _, exists := m.sessions[sess.ID()]; exists {
+		m.mu.Unlock()
+		_ = sess.Close()
+		return SessionInfo{}, fmt.Errorf("browser: duplicate session id %q", sess.ID())
 	}
 	m.sessions[sess.ID()] = h
 	m.mu.Unlock()
@@ -584,11 +605,31 @@ func (m *Manager) prepareAudit() error {
 		if strings.TrimSpace(m.cfg.Workspace) == "" {
 			return nil
 		}
-		dir = filepath.Join(m.cfg.Workspace, ".nabd", auditDirName)
-	}
-	dir = filepath.Clean(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("browser: create audit directory: %w", err)
+		if err := ensureNoSymlinksUnderBase(m.cfg.Workspace, filepath.Join(".nabd", auditDirName)); err != nil {
+			return err
+		}
+		wsRoot, err := os.OpenRoot(filepath.Clean(m.cfg.Workspace))
+		if err != nil {
+			return fmt.Errorf("browser: open workspace root for audit directory: %w", err)
+		}
+		_ = wsRoot.Mkdir(".nabd", 0o700)
+		mkErr := wsRoot.MkdirAll(filepath.Join(".nabd", auditDirName), 0o700)
+		_ = wsRoot.Close()
+		if mkErr != nil {
+			return fmt.Errorf("browser: create audit directory: %w", mkErr)
+		}
+		dir = filepath.Join(filepath.Clean(m.cfg.Workspace), ".nabd", auditDirName)
+	} else {
+		dir = filepath.Clean(dir)
+		if absDir, err := filepath.Abs(dir); err == nil {
+			if err := ensureNoSymlinksAbs(absDir); err != nil {
+				return err
+			}
+			dir = absDir
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("browser: create audit directory: %w", err)
+		}
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return fmt.Errorf("browser: set audit directory permissions: %w", err)
@@ -600,6 +641,13 @@ func (m *Manager) prepareAudit() error {
 	keys := strings.TrimSpace(m.cfg.AuditKeysPath)
 	if keys == "" {
 		keys = filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".keys")
+	}
+	for _, p := range []string{ckpt, keys} {
+		if absP, err := filepath.Abs(filepath.Clean(p)); err == nil {
+			if err := ensureNoSymlinksAbs(absP); err != nil {
+				return err
+			}
+		}
 	}
 	m.auditDir, m.auditCkpt, m.auditKeys = dir, filepath.Clean(ckpt), filepath.Clean(keys)
 	return nil
@@ -829,7 +877,8 @@ func (m *Manager) Press(ctx context.Context, a Action) (*nabdbrowse.ActionResult
 
 // Scroll scrolls a ref, or the whole page when Ref is zero.
 func (m *Manager) Scroll(ctx context.Context, a Action) (*nabdbrowse.ActionResult, error) {
-	switch strings.ToLower(strings.TrimSpace(a.Direction)) {
+	dir := strings.ToLower(strings.TrimSpace(a.Direction))
+	switch dir {
 	case "up", "down", "left", "right":
 	default:
 		return nil, errors.New("direction must be one of up, down, left or right")
@@ -849,7 +898,7 @@ func (m *Manager) Scroll(ctx context.Context, a Action) (*nabdbrowse.ActionResul
 	var res *nabdbrowse.ActionResult
 	err = m.withApproval(ctx, h, func(id string) error {
 		var callErr error
-		res, callErr = h.session.Scroll(ctx, ref, strings.ToLower(a.Direction), callOpts(id, a.Intent)...)
+		res, callErr = h.session.Scroll(ctx, ref, dir, callOpts(id, a.Intent)...)
 		return callErr
 	})
 	return res, err

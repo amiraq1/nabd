@@ -56,12 +56,14 @@ func buildApprovalPreview(reg *tools.Registry, tc ToolCall) approvalPreview {
 
 		preview := approvalPreview{GuardPath: p.Path}
 		base := "base sha256: (unavailable)"
-		if sum, err := reg.FileDigest(p.Path); err == nil {
-			base = "base sha256: " + sum
-			preview.GuardSHA = sum
-		} else {
-			preview.GuardPath = ""
-			base = "base sha256: (unavailable: " + sanitizeForDisplay(err.Error()) + ")"
+		if reg != nil {
+			if sum, err := reg.FileDigest(p.Path); err == nil {
+				base = "base sha256: " + sum
+				preview.GuardSHA = sum
+			} else {
+				preview.GuardPath = ""
+				base = "base sha256: (unavailable: " + sanitizeForDisplay(err.Error()) + ")"
+			}
 		}
 
 		var b strings.Builder
@@ -101,7 +103,9 @@ func buildApprovalPreview(reg *tools.Registry, tc ToolCall) approvalPreview {
 			Tool      string          `json:"tool"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &p)
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
+			return approvalPreview{Summary: "invalid mcp_call arguments: " + sanitizeForDisplay(err.Error())}
+		}
 
 		var b strings.Builder
 		b.WriteString("runs with your user permissions only after an isolation backend proved filesystem, network, memory and process limits; only user-preconfigured servers are accepted\n")
@@ -114,7 +118,9 @@ func buildApprovalPreview(reg *tools.Registry, tc ToolCall) approvalPreview {
 		var p struct {
 			Pkg string `json:"pkg"`
 		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &p)
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
+			return approvalPreview{Summary: "invalid go_verify arguments: " + sanitizeForDisplay(err.Error())}
+		}
 		pkg := p.Pkg
 		if pkg == "" {
 			pkg = "./..."
@@ -212,12 +218,31 @@ func prepareApprovalPreview(reg *tools.Registry, tc ToolCall) (approvalPreview, 
 		if tc.Function.Name == "mcp_call" {
 			var a struct {
 				Command string `json:"command"`
+				Tool    string `json:"tool"`
 			}
 			if err := json.Unmarshal([]byte(raw), &a); err != nil {
 				return approvalPreview{}, err
 			}
 			if strings.ContainsAny(a.Command, "\n\r\t") || sanitizeForDisplay(a.Command) != a.Command || !strings.Contains(p.Summary, "command: "+a.Command+"\n") {
 				return approvalPreview{}, fmt.Errorf("command cannot be fully displayed for approval")
+			}
+			if strings.ContainsAny(a.Tool, "\n\r\t") || sanitizeForDisplay(a.Tool) != a.Tool || !strings.Contains(p.Summary, "tool: "+a.Tool+"\n") {
+				return approvalPreview{}, fmt.Errorf("tool name cannot be fully displayed for approval")
+			}
+		}
+		if tc.Function.Name == "go_verify" {
+			var a struct {
+				Pkg string `json:"pkg"`
+			}
+			if err := json.Unmarshal([]byte(raw), &a); err != nil {
+				return approvalPreview{}, err
+			}
+			pkg := a.Pkg
+			if pkg == "" {
+				pkg = "./..."
+			}
+			if strings.ContainsAny(pkg, "\n\r\t") || sanitizeForDisplay(pkg) != pkg || !strings.Contains(p.Summary, "pkg: "+pkg) {
+				return approvalPreview{}, fmt.Errorf("pkg cannot be fully displayed for approval")
 			}
 		}
 		if tc.Function.Name == "web_search" {

@@ -35,7 +35,7 @@ func (m *uiModel) browseGateCmd() tea.Cmd {
 	if mgr == nil || m.lifecycle == nil {
 		return nil
 	}
-	return waitBrowseApproval(mgr, m.lifecycle.ctx)
+	return m.lifecycle.wrap(waitBrowseApproval(mgr, m.lifecycle.ctx))
 }
 
 func waitBrowseApproval(mgr *browser.Manager, ctx context.Context) tea.Cmd {

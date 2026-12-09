@@ -504,6 +504,13 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.status = m.t(msgStatusScrollToEndBeforeY)
 					return m, nil
 				}
+				if m.registry != nil {
+					if err := m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(m.pendingDisclosure.Content), "", true); err != nil {
+						m.status = fmt.Sprintf("Audit log error: %v", err)
+						m.refresh()
+						return m, nil
+					}
+				}
 				m.messages = append(m.messages, *m.pendingDisclosure)
 				m.pruneMessages(false)
 				m.pendingDisclosure = nil
@@ -513,6 +520,9 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if key == "n" || key == "no" {
 				id := m.pendingDisclosure.ToolCallID
+				if m.registry != nil {
+					_ = m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(m.pendingDisclosure.Content), "", false)
+				}
 				m.pendingDisclosure = nil
 				m.pendingTools = m.pendingTools[1:]
 				m.messages = append(m.messages, Message{Role: "tool", ToolCallID: id, Content: "Tool output disclosure rejected by user.", Display: "Tool output disclosure rejected"})
@@ -521,6 +531,9 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.Type == tea.KeyEsc {
 				id := m.pendingDisclosure.ToolCallID
+				if m.registry != nil {
+					_ = m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(m.pendingDisclosure.Content), "", false)
+				}
 				m.cancelActiveTask()
 				m.status = m.t(msgStatusCancelled)
 				m.messages = append(m.messages,
@@ -840,21 +853,24 @@ func (m uiModel) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		canAutoDisclose := false
-		if m.autoApprove == AutoApproveAll {
+		if m.autoApprove == AutoApproveAll && m.toolQueueMode == AutoApproveAll {
 			canAutoDisclose = true
-		} else if m.autoApprove == AutoApproveReadOnly && len(m.pendingTools) > 0 {
+		} else if m.autoApprove == AutoApproveReadOnly && m.toolQueueMode != AutoApproveOff && len(m.pendingTools) > 0 {
 			toolName := m.pendingTools[0].Function.Name
-			isReadOnly := m.registry.IsReadOnly(toolName)
+			isReadOnly := m.registry != nil && m.registry.IsReadOnly(toolName)
 			hasSecretWarnings := len(advisorySecretWarnings(msg.toolMsg.Content)) > 0
 			if isReadOnly && !hasSecretWarnings {
 				canAutoDisclose = true
 			}
 		}
 
-		if canAutoDisclose {
-			if len(m.pendingTools) > 0 {
-				_ = m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(msg.toolMsg.Content), string(m.autoApprove), true)
+		if canAutoDisclose && len(m.pendingTools) > 0 && m.registry != nil {
+			if err := m.registry.LogDisclosure(m.pendingTools[0].Function.Name, sha256Hex(msg.toolMsg.Content), string(m.autoApprove), true); err != nil {
+				m.status = fmt.Sprintf("Audit log error: %v", err)
+				canAutoDisclose = false
 			}
+		}
+		if canAutoDisclose {
 			m.messages = append(m.messages, msg.toolMsg)
 			m.pruneMessages(m.awaitingApproval || m.pendingDisclosure != nil)
 			if len(m.pendingTools) > 0 {
@@ -1038,7 +1054,7 @@ func (m *uiModel) issueApproval(tc ToolCall, autoMode string) (tools.Approval, e
 			return m.registry.ApproveWithIdentityAuto(tc.Function.Name, rawArgs, identity, autoMode)
 		}
 		return m.registry.ApproveWithIdentity(tc.Function.Name, rawArgs, identity)
-	case "web_fetch", "memory_save":
+	case "web_fetch", "web_search", "browser_start", "memory_save":
 		if autoMode != "" {
 			return m.registry.ApproveWithIdentityAuto(tc.Function.Name, rawArgs, m.approval.IdentitySHA256, autoMode)
 		}
@@ -2168,7 +2184,7 @@ func main() {
 	// Browser sessions stay guarded by the library: every mutating action is
 	// approved by a human through the TUI card, and the audit trail lives in
 	// .nabd/browse-audit (0700). A failure here only disables browsing.
-	if err := reg.EnableBrowse(browser.Config{Workspace: cwd}); err != nil {
+	if err := reg.EnableBrowse(browser.Config{Workspace: reg.WorkDir()}); err != nil {
 		fmt.Fprintf(os.Stderr, "Browser tools disabled: %v\n", err)
 	}
 	// External execution stays disabled unless a user-configured MCP allowlist
@@ -2178,33 +2194,39 @@ func main() {
 	}
 	cfgDir, err := defaultConfigDir()
 	if err != nil {
+		_ = reg.Close()
 		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
 		os.Exit(2)
 	}
 	cfg, keySource, err := LoadEffectiveConfig(cfgDir)
 	if err != nil {
+		_ = reg.Close()
 		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
 		os.Exit(2)
 	}
 	if err := cfg.Validate(); err != nil {
+		_ = reg.Close()
 		fmt.Fprintf(os.Stderr, "Config validation error: %v\n", err)
 		fmt.Fprintf(os.Stderr, "Tip: run 'nabd-agent setup' to configure your provider and API key securely.\n")
 		os.Exit(2)
 	}
 	client, err := llm.NewClient(cfg)
 	if err != nil {
+		_ = reg.Close()
 		fmt.Fprintf(os.Stderr, "Client error: %v\n", err)
 		os.Exit(2)
 	}
 	if os.Getenv("NABD_MODEL_CHECK") == "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		if checker, ok := client.(interface{ CheckModel(context.Context) error }); ok {
 			if err := checker.CheckModel(ctx); err != nil {
+				cancel()
+				_ = reg.Close()
 				fmt.Fprintf(os.Stderr, "Model check failed: %v\n", err)
 				os.Exit(2)
 			}
 		}
+		cancel()
 	}
 	ttyOut := newSyncTTYWriter(os.Stdout)
 	inline := inlineModeEnabled(os.Args[1:], os.Getenv)

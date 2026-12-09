@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -153,7 +154,6 @@ func NewRegistry(workDir string, approvers ...ApprovalFunc) (*Registry, error) {
 			retentionInterval = parsed
 		}
 	}
-	store.StartRetention(context.Background(), retentionInterval)
 
 	if path := os.Getenv(MCPConfigEnv); strings.TrimSpace(path) != "" {
 		cfg, err := LoadMCPConfig(path)
@@ -191,6 +191,7 @@ func NewRegistry(workDir string, approvers ...ApprovalFunc) (*Registry, error) {
 	}
 	r.webConfig = webCfg
 
+	store.StartRetention(context.Background(), retentionInterval)
 	r.registerDefaults()
 	return r, nil
 }
@@ -244,6 +245,9 @@ func (r *Registry) MCPIdentity(name string) (string, error) {
 
 // Close releases the workspace handle. The registry must not be used afterwards.
 func (r *Registry) Close() error {
+	if r == nil {
+		return nil
+	}
 	if r.shadow != nil {
 		r.shadow.StopRetention()
 	}
@@ -445,6 +449,9 @@ func (r *Registry) resolveSafePath(relPath string) (string, error) {
 	if strings.ContainsRune(relPath, 0) {
 		return "", fmt.Errorf("invalid path: contains NUL byte")
 	}
+	if runtime.GOOS == "windows" && strings.ContainsRune(relPath, ':') {
+		return "", fmt.Errorf("invalid path: colon is not allowed: %s", relPath)
+	}
 	cleaned := filepath.Clean(relPath)
 	if filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" {
 		return "", fmt.Errorf("absolute paths are not allowed: %s", relPath)
@@ -470,6 +477,35 @@ func (r *Registry) resolveSafePath(relPath string) (string, error) {
 	}
 
 	return cleaned, nil
+}
+
+// validateWorkspaceWalkPath verifies that rawPath resolves safely inside the
+// workspace root and contains no symlink components.
+func (r *Registry) validateWorkspaceWalkPath(rawPath string) (string, error) {
+	rel, err := r.resolveSafePath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return ".", nil
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := ""
+	for _, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err := r.root.Lstat(cur)
+		if err != nil {
+			return "", fmt.Errorf("stat path component %q: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlink path components are not allowed: %s", cur)
+		}
+	}
+	return rel, nil
 }
 
 // isSensitivePath denies credentials, VCS internals and the reserved .nabd
@@ -1956,7 +1992,11 @@ func (r *Registry) registerOtherTools() {
 			var p struct {
 				Path string `json:"path"`
 			}
-			_ = json.Unmarshal(args, &p)
+			if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+				if err := decodeStrictJSONObject(args, &p); err != nil {
+					return "", fmt.Errorf("invalid list_dir arguments: %w", err)
+				}
+			}
 			if strings.TrimSpace(p.Path) == "" {
 				p.Path = "."
 			}
@@ -2109,7 +2149,9 @@ func (r *Registry) goVerifyCommand(ctx context.Context, pkg string) (*exec.Cmd, 
 		configureProcessTree(cmd)
 		return cmd, nil
 	}
-	goroot, err := exec.Command(goTool, "env", "GOROOT").Output()
+	gorootCmd := exec.CommandContext(ctx, goTool, "env", "GOROOT")
+	gorootCmd.Env = env
+	goroot, err := gorootCmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("locate GOROOT: %w", err)
 	}

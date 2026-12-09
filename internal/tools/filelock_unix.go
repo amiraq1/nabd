@@ -89,8 +89,5 @@ func (l *processLock) close() error {
 	err := unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
 	closeErr := l.file.Close()
 	l.file = nil
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return errors.Join(err, closeErr)
 }

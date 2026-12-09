@@ -177,6 +177,9 @@ func runMCPServerProtocol(callCtx context.Context, process *mcpProcess, stdin, s
 }
 
 func collectMCPTextWithLimit(result *mcp.CallToolResult, maxBytes int) string {
+	if result == nil {
+		return "(no text content returned)"
+	}
 	var out strings.Builder
 	truncated := false
 	for _, content := range result.Content {
