@@ -240,8 +240,12 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("closing %s: %w", tmpPath, err)
 	}
 
-	if runtime.GOOS == "windows" {
-		_ = os.Remove(targetPath)
+	if info, err := os.Lstat(targetPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", targetPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspecting %s: %w", targetPath, err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
@@ -352,9 +356,12 @@ func LoadEffectiveConfig(configDir string) (llm.Config, string, error) {
 		}
 	}
 
+	savedProvider := strings.ToLower(strings.TrimSpace(savedCfg.Provider))
+	sameSavedProvider := savedProvider == "" || savedProvider == provider
+
 	baseURL := strings.TrimSpace(os.Getenv("NABD_BASE_URL"))
 	if baseURL == "" {
-		if savedCfg.BaseURL != "" {
+		if sameSavedProvider && savedCfg.BaseURL != "" {
 			baseURL = savedCfg.BaseURL
 		} else {
 			if provider == llm.ProviderGemini {
@@ -367,7 +374,7 @@ func LoadEffectiveConfig(configDir string) (llm.Config, string, error) {
 
 	model := strings.TrimSpace(os.Getenv("NABD_MODEL"))
 	if model == "" {
-		if savedCfg.Model != "" {
+		if sameSavedProvider && savedCfg.Model != "" {
 			model = savedCfg.Model
 		} else {
 			if provider == llm.ProviderGemini {
@@ -568,9 +575,21 @@ func runSetupWithOptions(opts setupOptions) int {
 		return 1
 	}
 
-	existingCfg, _ := loadSavedConfig(opts.ConfigDir)
-	existingOpenAIKey, _ := readSavedKey(filepath.Join(opts.ConfigDir, "api_key"))
-	existingGeminiKey, _ := readSavedKey(filepath.Join(opts.ConfigDir, "gemini_api_key"))
+	existingCfg, err := loadSavedConfig(opts.ConfigDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(opts.Stderr, "Error reading existing config: %v\n", err)
+		return 1
+	}
+	existingOpenAIKey, err := readSavedKey(filepath.Join(opts.ConfigDir, "api_key"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(opts.Stderr, "Error reading saved OpenAI API key: %v\n", err)
+		return 1
+	}
+	existingGeminiKey, err := readSavedKey(filepath.Join(opts.ConfigDir, "gemini_api_key"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(opts.Stderr, "Error reading saved Gemini API key: %v\n", err)
+		return 1
+	}
 
 	scanner := bufio.NewScanner(opts.Stdin)
 
@@ -593,7 +612,11 @@ func runSetupWithOptions(opts setupOptions) int {
 	}
 
 	// 2. Base URL
-	defaultBaseURL := existingCfg.BaseURL
+	sameExistingProvider := existingCfg.Provider == "" || strings.EqualFold(strings.TrimSpace(existingCfg.Provider), provider)
+	defaultBaseURL := ""
+	if sameExistingProvider {
+		defaultBaseURL = existingCfg.BaseURL
+	}
 	if defaultBaseURL == "" {
 		if provider == llm.ProviderGemini {
 			defaultBaseURL = llm.DefaultGeminiBaseURL
@@ -616,7 +639,10 @@ func runSetupWithOptions(opts setupOptions) int {
 	}
 
 	// 3. Model
-	defaultModel := existingCfg.Model
+	defaultModel := ""
+	if sameExistingProvider {
+		defaultModel = existingCfg.Model
+	}
 	if defaultModel == "" {
 		if provider == llm.ProviderGemini {
 			defaultModel = llm.DefaultGeminiModel

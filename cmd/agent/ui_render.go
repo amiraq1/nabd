@@ -192,48 +192,70 @@ func truncateWorkspace(path string, maxLen int) string {
 
 // truncateEnd truncates a string from the end with "…".
 func truncateEnd(s string, maxLen int) string {
-	if maxLen <= 0 {
-		return ""
-	}
-	if lipgloss.Width(s) <= maxLen {
-		return s
-	}
-	if maxLen == 1 {
-		return "…"
-	}
-
-	runes := []rune(s)
-	for len(runes) > 0 && lipgloss.Width(string(runes)+"…") > maxLen {
-		runes = runes[:len(runes)-1]
-	}
-	return string(runes) + "…"
+	return truncateEndWithGlyph(s, "…", maxLen)
 }
 
 // truncateEndWithEllipsis truncates a string from the end using the active
 // ellipsis glyph ("…" in Unicode mode, "..." in ASCII mode).
 func truncateEndWithEllipsis(s string, maxLen int) string {
+	return truncateEndWithGlyph(s, activeEllipsisGlyph(), maxLen)
+}
+
+// truncateEndWithGlyph truncates s to at most maxLen display columns while
+// preserving complete ANSI CSI sequences and closing active SGR styling.
+func truncateEndWithGlyph(s, ell string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
 	if lipgloss.Width(s) <= maxLen {
 		return s
 	}
-	ell := activeEllipsisGlyph()
 	ellW := lipgloss.Width(ell)
 	if maxLen <= ellW {
-		if isASCIIMode() {
+		if ell == "..." {
 			return ell[:maxLen]
 		}
-		if maxLen == 1 {
-			return "…"
+		if maxLen == ellW {
+			return ell
 		}
 		return ""
 	}
-	runes := []rune(s)
-	for len(runes) > 0 && lipgloss.Width(string(runes)+ell) > maxLen {
-		runes = runes[:len(runes)-1]
+
+	var kept strings.Builder
+	sgrActive := false
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			end := i + 2
+			for end < len(s) && !(s[end] >= 0x40 && s[end] <= 0x7e) {
+				end++
+			}
+			if end < len(s) {
+				end++
+			}
+			seq := s[i:end]
+			kept.WriteString(seq)
+			if strings.HasSuffix(seq, "m") {
+				sgrActive = seq != "\x1b[0m" && seq != "\x1b[m"
+			}
+			i = end
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 0 {
+			break
+		}
+		candidate := kept.String() + s[i:i+size] + ell
+		if lipgloss.Width(candidate) > maxLen {
+			break
+		}
+		kept.WriteString(s[i : i+size])
+		i += size
 	}
-	return string(runes) + ell
+	out := kept.String() + ell
+	if sgrActive {
+		out += "\x1b[0m"
+	}
+	return out
 }
 
 // formatTurnDurationLang formats a completed turn's elapsed duration for local
@@ -840,7 +862,11 @@ func renderMarkdownSafe(rawText string, width int) string {
 				}
 			}
 			itemFormatted := formatInlineMarkdown(item)
-			b.WriteString(mdBulletStyle.Render("  • ") + itemFormatted + "\n")
+			bulletPrefix := mdBulletStyle.Render("  • ")
+			if isASCIIMode() {
+				bulletPrefix = mdBulletStyle.Render("  * ")
+			}
+			b.WriteString(bulletPrefix + itemFormatted + "\n")
 			continue
 		}
 

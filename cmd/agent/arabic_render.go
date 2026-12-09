@@ -798,18 +798,27 @@ func reorderLinePracticalBiDi(clusters []styledCluster, baseRTL bool) []styledCl
 		}
 	}
 
-	// Resolve whitespace/neutral clusters sitting strictly between two LTR tokens to LTR.
+	// Resolve whitespace/neutral clusters sitting strictly between two LTR tokens to LTR,
+	// or strictly between two RTL tokens to RTL (so multi-word Arabic spans stay contiguous
+	// even on an LTR-base line like "hello مرحبا بكم world").
 	for i := 1; i < n-1; i++ {
-		if (out[i].dir == clsWS || out[i].dir == clsNeutral) && !isRTL[i-1] {
+		if out[i].dir == clsWS || out[i].dir == clsNeutral {
 			j := i + 1
 			for j < n && (out[j].dir == clsWS || out[j].dir == clsNeutral) {
 				j++
 			}
-			if j < n && !isRTL[j] && isLTRToken[i-1] && isLTRToken[j] {
-				for k := i; k < j; k++ {
-					isRTL[k] = false
+			if j < n {
+				if isLTRToken[i-1] && isLTRToken[j] && !isRTL[i-1] && !isRTL[j] {
+					for k := i; k < j; k++ {
+						isRTL[k] = false
+					}
+				} else if out[i-1].dir == clsRTL && out[j].dir == clsRTL && isRTL[i-1] && isRTL[j] {
+					for k := i; k < j; k++ {
+						isRTL[k] = true
+					}
 				}
 			}
+			i = j - 1
 		}
 	}
 
