@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	nabdbrowse "github.com/amiraq1/nabd-browse"
 )
@@ -25,18 +26,27 @@ func (s *scrollRecordingBackend) Scroll(_ context.Context, _ nabdbrowse.Ref, dir
 
 func TestManagerStartEnforcesMaxSessionsConcurrentlyAndNilControl(t *testing.T) {
 	ws := t.TempDir()
+	const callers = 8
 	var seq int
 	var seqMu sync.Mutex
 	var created []*fakeBackend
+	entered := make(chan struct{}, callers)
+	release := make(chan struct{})
 	mgr, err := NewManager(Config{
 		Workspace: ws,
-		Opener: func(context.Context, nabdbrowse.Options) (Backend, Approver, error) {
+		Opener: func(ctx context.Context, _ nabdbrowse.Options) (Backend, Approver, error) {
 			seqMu.Lock()
 			seq++
 			id := seq
 			fb := &fakeBackend{id: string(rune('a' + id))}
 			created = append(created, fb)
 			seqMu.Unlock()
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
 			return fb, &fakeControl{backend: fb}, nil
 		},
 	})
@@ -45,7 +55,6 @@ func TestManagerStartEnforcesMaxSessionsConcurrentlyAndNilControl(t *testing.T) 
 	}
 	defer mgr.Close()
 
-	const callers = 8
 	var wg sync.WaitGroup
 	errs := make(chan error, callers)
 	for i := 0; i < callers; i++ {
@@ -56,6 +65,15 @@ func TestManagerStartEnforcesMaxSessionsConcurrentlyAndNilControl(t *testing.T) 
 			errs <- err
 		}()
 	}
+	for i := 0; i < callers; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("timed out waiting for caller %d/%d to enter Opener", i+1, callers)
+		}
+	}
+	close(release)
 	wg.Wait()
 	close(errs)
 
@@ -80,6 +98,7 @@ func TestManagerStartEnforcesMaxSessionsConcurrentlyAndNilControl(t *testing.T) 
 	if closedCount != callers-maxSessions {
 		t.Fatalf("rejected sessions closed=%d, want %d (must close leaked sessions immediately)", closedCount, callers-maxSessions)
 	}
+	t.Logf("closed=%d", closedCount)
 
 	// Duplicate session ID must be rejected and closed immediately without deadlock.
 	dupCalls := 0

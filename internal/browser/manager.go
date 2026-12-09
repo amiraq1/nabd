@@ -557,6 +557,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionInfo, err
 	if err != nil {
 		return SessionInfo{}, err
 	}
+	if sess == nil {
+		return SessionInfo{}, errors.New("browser: session backend unavailable")
+	}
+	if strings.TrimSpace(sess.ID()) == "" {
+		_ = sess.Close()
+		return SessionInfo{}, errors.New("browser: session ID is empty")
+	}
 	if ctrl == nil {
 		_ = sess.Close()
 		return SessionInfo{}, errors.New("browser: session control unavailable")
