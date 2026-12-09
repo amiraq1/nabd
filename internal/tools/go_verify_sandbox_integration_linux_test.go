@@ -61,7 +61,7 @@ func TestSandboxBoundaries(t *testing.T) {
 		}
 	}
 
-	for _, target := range []string{"/etc/nabd-probe", "/usr/nabd-probe"} {
+	for _, target := range []string{"/etc/nabd-probe", "/usr/nabd-probe", "/usr/local/nabd-probe", "/nabd/nabd-probe"} {
 		if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
 			report.WriteString("BLOCKED write " + target + "\n")
 			continue
@@ -314,7 +314,7 @@ func TestGoVerifySandboxHidesWorkspaceSecrets(t *testing.T) {
 			t.Errorf("%s was reachable inside go_verify's sandbox: %s", rel, report)
 		}
 	}
-	for _, target := range []string{"/etc/nabd-probe", "/usr/nabd-probe"} {
+	for _, target := range []string{"/etc/nabd-probe", "/usr/nabd-probe", "/usr/local/nabd-probe", "/nabd/nabd-probe"} {
 		if !strings.Contains(report, "BLOCKED write "+target) {
 			t.Errorf("write to %s was not blocked: %s", target, report)
 		}
