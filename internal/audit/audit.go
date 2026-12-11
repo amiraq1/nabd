@@ -14,10 +14,13 @@
 // .nabd/audit.lock. Open and Verify scan .nabd/audit.state.json, all retained
 // archives, and .nabd/audit.log in full.
 //
-// Tail-truncation and retention limitations: because there is no external
-// out-of-band checkpoint, a local attacker with write access to .nabd/ can
-// delete trailing events, delete everything, or roll back the entire directory
-// to an older signed snapshot without detection across separate runs. Within a
+// Tail-truncation and retention limitations: without an external checkpoint, a
+// local attacker with write access to .nabd/ can delete trailing events, delete
+// everything, or roll back the entire directory to an older signed snapshot
+// without detection across separate runs. Setting NABD_AUDIT_CHECKPOINT_FILE to
+// a path outside .nabd (see checkpoint.go) makes Open and Verify reject such a
+// rollback with ErrAuditRollbackDetected, provided the attacker cannot also
+// rewrite that file. Within a
 // single running Log instance, Verify and Write detect truncation below the
 // in-memory sequence counter and reject stale handles whose rotation history has
 // already been pruned. A local user who can write both .nabd/ and
@@ -104,6 +107,9 @@ type Log struct {
 	anchored bool
 	lockWait time.Duration
 
+	// checkpointPath is the optional external anchor (NABD_AUDIT_CHECKPOINT_FILE).
+	checkpointPath string
+
 	// Internal limits and per-instance test seams (zero/nil in production).
 	maxBytes        int64
 	maxArchives     int
@@ -187,6 +193,12 @@ func openWithLimits(root *os.Root, maxBytes int64, maxArchives int) (*Log, error
 		l.hmacKey = key
 		l.mode = modeHMACSHA256
 	}
+	if value := os.Getenv(CheckpointEnv); value != "" {
+		if err := l.validateCheckpointPath(value); err != nil {
+			return nil, err
+		}
+		l.checkpointPath = value
+	}
 	if err := l.loadChain(); err != nil {
 		return nil, err
 	}
@@ -200,7 +212,7 @@ func (l *Log) loadChain() (err error) {
 	}
 	if !exists {
 		l.resetToGenesis()
-		return nil
+		return l.checkAgainstCheckpoint(0, l.genesis(), nil)
 	}
 
 	lock, err := acquireAuditLock(l.root, l.lockWait)
@@ -219,17 +231,20 @@ func (l *Log) loadChain() (err error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			l.resetToGenesis()
-			return nil
+			return l.checkAgainstCheckpoint(0, l.genesis(), nil)
 		}
 		return err
 	}
 	if !listing.hasActive && !listing.hasState && len(listing.diskArchives) == 0 {
 		l.resetToGenesis()
-		return nil
+		return l.checkAgainstCheckpoint(0, l.genesis(), nil)
 	}
 
 	snap, err := l.verifyDiskLocked(listing, false)
 	if err != nil {
+		return err
+	}
+	if err := l.checkAgainstCheckpoint(snap.endSeq, snap.endHash, &snap); err != nil {
 		return err
 	}
 	l.applySnapshot(snap)
@@ -940,6 +955,10 @@ func (l *Log) Write(event Event) (err error) {
 	}
 	l.anchored = true
 
+	if cpErr := l.advanceCheckpointLocked(); cpErr != nil {
+		return cpErr
+	}
+
 	if !existed {
 		if syncErr := l.syncLogDirectory(); syncErr != nil {
 			return syncErr
@@ -1347,6 +1366,9 @@ func (l *Log) Verify() (err error) {
 		return err
 	}
 	if err := l.verifyAnchorTransition(snap); err != nil {
+		return err
+	}
+	if err := l.checkAgainstCheckpoint(snap.endSeq, snap.endHash, &snap); err != nil {
 		return err
 	}
 	l.applySnapshot(snap)

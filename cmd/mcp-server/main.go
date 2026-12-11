@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/amiraq1/nabd/internal/memory"
 	"github.com/amiraq1/nabd/internal/tools"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -102,7 +103,10 @@ func makeHandler(reg *tools.Registry, name string) server.ToolHandlerFunc {
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid tool arguments: %v", err)), nil
 		}
-		result := reg.Run(ctx, name, args)
+		// The stdio server has no interactive disclosure gate, so output is
+		// filtered deterministically before it reaches the client. This covers
+		// error strings too, which can echo user-supplied paths.
+		result, _ := memory.RedactAdvisorySecrets(reg.Run(ctx, name, args))
 		return mcp.NewToolResultText(result), nil
 	}
 }
