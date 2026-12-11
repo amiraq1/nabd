@@ -83,7 +83,7 @@ func openMemoryDir(root *os.Root, create bool) (*memoryDirHandle, error) {
 			return nil, fmt.Errorf("memory: create %s: %w", dirName, err)
 		}
 	}
-	memDir, err := safefs.VerifyDirNoReparseWindows(memPath)
+	memDir, err := safefs.VerifyChildDirWindows(nabdDir, memPath)
 	if err != nil {
 		_ = nabdDir.Close()
 		return nil, err
@@ -120,6 +120,11 @@ func acquireMemoryLock(ctx context.Context, h *memoryDirHandle, wait time.Durati
 	if f == nil {
 		_ = windows.CloseHandle(handle)
 		return nil, fmt.Errorf("memory: invalid handle for %s", lockFileName)
+	}
+	// The lock file was opened by path; it must live in the verified directory.
+	if err := safefs.CheckChildOfWindows(h.memDir, f); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	var bhfi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &bhfi); err != nil {
@@ -184,7 +189,7 @@ func readEntriesFile(h *memoryDirHandle, maxBytes int64) ([]byte, error) {
 		return nil, errors.New("memory: nil directory handle")
 	}
 	fullPath := filepath.Join(h.memPath, entriesFileName)
-	f, info, err := safefs.OpenRegularNoReparseWindows(fullPath)
+	f, info, err := safefs.OpenRegularChildWindows(h.memDir, fullPath)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +252,13 @@ func writeEntriesAtomic(
 		_ = windows.CloseHandle(handle)
 		_ = os.Remove(tmpPath)
 		return errors.New("memory: invalid temp handle")
+	}
+	// The temp file was created by path. If the directory was swapped it now
+	// sits outside the workspace: remove it and refuse to write or rename.
+	if err := safefs.CheckChildOfWindows(h.memDir, f); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
 	}
 
 	var writeErr error

@@ -450,14 +450,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out="$(go test ./internal/safefs ./internal/tools -count=1 -v \
-            -run '^(TestOpenFileNoFollowRejectsIntermediateSwapToJunction|TestSandboxUnavailableKeepsRestrictedToolsDisabled|TestSandboxUnsupportedPlatformIgnoresOptIn)$' 2>&1)" || { echo "$out"; exit 1; }
+          out="$(go test ./internal/safefs ./internal/tools ./internal/memory ./internal/audit ./cmd/agent -count=1 -v \
+            -run '^(TestOpenFileNoFollowRejectsIntermediateSwapToJunction|TestReadEntriesFileRejectsSwappedMemoryDir|TestWriteEntriesAtomicRejectsSwappedMemoryDir|TestAcquireMemoryLockRejectsSwappedMemoryDir|TestOpenInAuditDirRejectsSwappedNabdDir|TestReadSkillFileRejectsSwappedSkillsDir|TestScanCommandsDirRejectsSwappedCommandsDir|TestSandboxUnavailableKeepsRestrictedToolsDisabled|TestSandboxUnsupportedPlatformIgnoresOptIn)$' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::a required Windows proof was skipped (junction creation failed?)"
             exit 1
           fi
           for name in TestOpenFileNoFollowRejectsIntermediateSwapToJunction \
+                      TestReadEntriesFileRejectsSwappedMemoryDir \
+                      TestWriteEntriesAtomicRejectsSwappedMemoryDir \
+                      TestAcquireMemoryLockRejectsSwappedMemoryDir \
+                      TestOpenInAuditDirRejectsSwappedNabdDir \
+                      TestReadSkillFileRejectsSwappedSkillsDir \
+                      TestScanCommandsDirRejectsSwappedCommandsDir \
                       TestSandboxUnavailableKeepsRestrictedToolsDisabled \
                       TestSandboxUnsupportedPlatformIgnoresOptIn; do
             grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
