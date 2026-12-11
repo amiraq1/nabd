@@ -49,6 +49,7 @@ func main(){
   case "initialize": fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"probe\",\"version\":\"1\"}}}\n",id)
   case "tools/call":
    switch {
+   case strings.Contains(mode,"stream"): os.Stdout.WriteString("{\"jsonrpc\":\"2.0\",\"id\":"+id+",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"PARTIAL-STREAM-MUST-NOT-SURFACE"); for {time.Sleep(time.Hour)}
    case strings.Contains(mode,"hang"): for {time.Sleep(time.Hour)}
    case strings.Contains(mode,"error"): fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"probe failure\"}}\n",id)
    case strings.Contains(mode,"large"): text,_:=json.Marshal(strings.Repeat("X",2<<20)); fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}]}}\n",id,text)
