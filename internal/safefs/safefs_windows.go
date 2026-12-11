@@ -63,8 +63,9 @@ func OpenRegularNoReparseWindows(fullPath string) (*os.File, os.FileInfo, error)
 }
 
 // VerifyDirNoReparseWindows opens fullPath with FILE_FLAG_OPEN_REPARSE_POINT
-// and verifies it is a non-reparse directory. Note Win32 lacks openat(dirfd),
-// so an intermediate directory swap window remains between check and child open.
+// and verifies it is a non-reparse directory. Win32 lacks openat(dirfd), so a
+// caller that opens a child by path after this call still has a swap window;
+// OpenFileNoFollow closes it by comparing final paths of the held handles.
 func VerifyDirNoReparseWindows(fullPath string) (*os.File, error) {
 	utf16Path, err := windows.UTF16PtrFromString(fullPath)
 	if err != nil {
@@ -101,6 +102,38 @@ func VerifyDirNoReparseWindows(fullPath string) (*os.File, error) {
 		return nil, ErrNotDirectory
 	}
 	return f, nil
+}
+
+// finalPathOfHandle returns the DOS path the kernel currently associates with h,
+// without the extended-length prefix. Unlike the path used to open the handle
+// it reflects renames and reparse points that were traversed.
+func finalPathOfHandle(h windows.Handle) (string, error) {
+	buf := make([]uint16, 512)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if int(n) < len(buf) {
+			return trimExtendedPrefix(windows.UTF16ToString(buf[:n])), nil
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+func trimExtendedPrefix(p string) string {
+	switch {
+	case strings.HasPrefix(p, `\\?\UNC\`):
+		return `\\` + p[len(`\\?\UNC\`):]
+	case strings.HasPrefix(p, `\\?\`):
+		return p[len(`\\?\`):]
+	}
+	return p
+}
+
+// pathHasParent reports whether child is a direct entry of parent.
+func pathHasParent(child, parent string) bool {
+	return strings.EqualFold(filepath.Clean(filepath.Dir(child)), filepath.Clean(parent))
 }
 
 func mapWindowsOpenErr(err error) error {
@@ -165,6 +198,10 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
 	}
 	var heldDirs []*os.File
+	// chain holds the final path of each held directory, aligned with cur. Every
+	// newly opened handle must sit directly under the last entry, otherwise an
+	// ancestor was swapped after it was verified (NB-FS-01).
+	var chain []string
 	defer func() {
 		for _, d := range heldDirs {
 			_ = d.Close()
@@ -178,6 +215,9 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 			// The parent was already verified as a real directory and is held
 			// open; resolving ".." against it stays inside the verified chain.
 			cur = filepath.Dir(cur)
+			if len(chain) > 0 {
+				chain = chain[:len(chain)-1]
+			}
 			continue
 		}
 		next := filepath.Join(cur, part)
@@ -190,11 +230,36 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 			return nil, nil, dErr
 		}
 		heldDirs = append(heldDirs, d)
+		fp, fErr := finalPathOfHandle(windows.Handle(d.Fd()))
+		if fErr != nil {
+			return nil, nil, fmt.Errorf("%w: resolve final path of %s: %v", ErrPathChanged, next, fErr)
+		}
+		// The first component sits under the volume root. Its final path can
+		// differ from the written prefix (subst or mapped drives), so only
+		// deeper components are compared with their held parent.
+		if len(chain) > 0 && !pathHasParent(fp, chain[len(chain)-1]) {
+			return nil, nil, fmt.Errorf("%w: %s resolved to %s", ErrPathChanged, next, fp)
+		}
+		chain = append(chain, fp)
 		cur = next
+		if afterDirVerifiedHook != nil {
+			afterDirVerifiedHook(cur)
+		}
 	}
 	f, info, err := OpenRegularNoReparseWindows(cur)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(chain) > 0 {
+		lp, lErr := finalPathOfHandle(windows.Handle(f.Fd()))
+		if lErr != nil {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("%w: resolve final path of %s: %v", ErrPathChanged, cur, lErr)
+		}
+		if !pathHasParent(lp, chain[len(chain)-1]) {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("%w: %s resolved to %s", ErrPathChanged, cur, lp)
+		}
 	}
 	// Windows has no POSIX mode bits, so the policy's private-file requirements
 	// map to NTFS ownership, hard-link count and DACL checks on the open handle.
@@ -214,6 +279,11 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 	}
 	return f, info, nil
 }
+
+// afterDirVerifiedHook is a test seam that runs right after a directory
+// component was verified and is held open, so a test can deterministically
+// swap the path underneath the walk. Production leaves it nil.
+var afterDirVerifiedHook func(verifiedPath string)
 
 // windowsSecurityHook is a test seam for deterministically exercising owner and
 // DACL error paths (e.g., foreign owner SIDs) without requiring SeRestorePrivilege.
