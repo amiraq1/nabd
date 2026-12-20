@@ -6,7 +6,7 @@ Go: `go.mod` requires 1.27.5; CI runs 1.27.5; the authoring machine runs 1.27.3 
 
 ## Verdict: CONDITIONAL PASS
 
-Conditions that remain open are listed under "Residual risks" and "Not verified". `PASS` is withheld because the line-by-line human review of the security files is not complete (see A. Review) and because two accepted risks remain.
+Conditions that remain open are listed under "Residual risks" and "Not verified". `PASS` is withheld because the independent human security review of the security files has not taken place (see A. Review). Three accepted risks remain (Residual risks 1, 2 and 7): a same-UID attacker can replace a user-owned helper install; the bubblewrap < 0.10 path-bind fallback is unit-tested only; and the full `Registry.Close` is not safe during concurrent tool execution.
 
 ## Evidence (first green run: CI run 50645673875, commit 5e45456; the current evidence is under A-14)
 
