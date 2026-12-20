@@ -92,7 +92,11 @@ func buildProgram(t *testing.T, dir, name, src string, ldflags string) string {
 }
 
 func testConfig(bwrap string) backendConfig {
+	// Unit tests never execute bwrap to detect features; descriptor binds are
+	// assumed unless a test says otherwise.
+	fdBinds := true
 	return backendConfig{
+		bindFD:       &fdBinds,
 		getenv:       noEnv,
 		candidates:   []string{bwrap},
 		bwrapPolicy:  testPolicy(),
@@ -725,5 +729,56 @@ func TestSandboxUnavailableBackendFailsClosed(t *testing.T) {
 	}
 	if _, err := bad.Wrap(context.Background(), p, "/bin/true"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Wrap error = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestSandboxBindsHelpersByDescriptor(t *testing.T) {
+	limiter, probe := helpersFor(t)
+	fake := buildProgram(t, t.TempDir(), "bwrap", markerProgram, "")
+	cfg := testConfig(fake)
+	cfg.limiter = limiter
+	b := newTestBackend(t, cfg)
+	ws := t.TempDir()
+	cmd, err := b.Wrap(context.Background(), Profile{WorkDir: ws, MemoryLimitBytes: 1 << 30, ProcessLimit: 8}, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(cmd.Args, "\x00")
+	for _, want := range []string{"--ro-bind-fd\x004\x00/nabd/limiter", "--ro-bind-fd\x005\x00/nabd/target"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %q", want, cmd.Args)
+		}
+	}
+	if strings.Contains(joined, limiter) || strings.Contains(joined, probe) {
+		t.Fatalf("security failure: helper paths are still passed to bwrap: %q", cmd.Args)
+	}
+	if len(cmd.ExtraFiles) != 3 {
+		t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target", len(cmd.ExtraFiles))
+	}
+	lf, err := os.Stat(limiter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := cmd.ExtraFiles[1].Stat()
+	if err != nil || !os.SameFile(lf, got) {
+		t.Fatalf("descriptor 4 is not the verified limiter: %v", err)
+	}
+}
+
+func TestSandboxOldBubblewrapRequiresSystemInstall(t *testing.T) {
+	limiter, probe := helpersFor(t)
+	fake := buildProgram(t, t.TempDir(), "bwrap", markerProgram, "")
+	cfg := testConfig(fake)
+	cfg.limiter = limiter
+	noFD := false
+	cfg.bindFD = &noFD
+	b := newTestBackend(t, cfg)
+	_, err := b.Wrap(context.Background(), Profile{WorkDir: t.TempDir(), MemoryLimitBytes: 1 << 30, ProcessLimit: 8}, probe)
+	if os.Geteuid() == 0 {
+		t.Log("root-owned temp dirs satisfy the system-install class; the refusal is exercised for non-root only")
+		return
+	}
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "--ro-bind-fd") {
+		t.Fatalf("security failure: a path-based helper bind was allowed for a user-owned install: %v", err)
 	}
 }

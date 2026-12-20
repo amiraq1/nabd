@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/amiraq1/nabd/internal/sandbox/proofproto"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -56,6 +57,9 @@ type backendConfig struct {
 	helperPolicy trustPolicy
 	limiter      string
 	probe        string
+	// bindFD, when non-nil, replaces the runtime detection of bubblewrap
+	// --ro-bind-fd support. Unexported test seam only.
+	bindFD *bool
 }
 
 func productionConfig() backendConfig {
@@ -74,12 +78,16 @@ type linuxBackend struct {
 	exe        *trustedFile // verified Bubblewrap, held open for the backend's lifetime
 	resolveErr error
 	closed     bool
+	helpers    map[string]*trustedFile // verified helper binaries, keyed by canonical path
+
+	bindFDOnce sync.Once
+	bindFD     bool
 }
 
 func current() Backend { return newLinuxBackend(productionConfig()) }
 
 func newLinuxBackend(cfg backendConfig) *linuxBackend {
-	b := &linuxBackend{cfg: cfg}
+	b := &linuxBackend{cfg: cfg, helpers: map[string]*trustedFile{}}
 	b.exe, b.resolveErr = resolveBwrap(cfg.getenv, cfg.candidates, cfg.bwrapPolicy)
 	return b
 }
@@ -97,6 +105,10 @@ func (b *linuxBackend) Close() error {
 	b.closed = true
 	err := b.exe.close()
 	b.exe = nil
+	for k, h := range b.helpers {
+		_ = h.close()
+		delete(b.helpers, k)
+	}
 	return err
 }
 
@@ -136,7 +148,7 @@ func (b *linuxBackend) unavailable() error {
 // It never uses a path for execution. A held-descriptor integrity check and a
 // path-replacement check run first: if the installed file changed after the
 // proof, execution is refused until the agent is restarted and re-proves.
-func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string) (*exec.Cmd, error) {
+func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string, extra ...*os.File) (*exec.Cmd, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.exe == nil || b.closed {
@@ -148,7 +160,7 @@ func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string) (*exec.C
 	if err := b.exe.pathStillBound(); err != nil {
 		return nil, err
 	}
-	return b.fdCommandLocked(ctx, args), nil
+	return b.fdCommandLocked(ctx, args, extra...), nil
 }
 
 func (b *linuxBackend) unavailableLocked() error {
@@ -162,44 +174,107 @@ func (b *linuxBackend) unavailableLocked() error {
 }
 
 // fdCommandLocked executes the open descriptor. Callers hold b.mu.
-func (b *linuxBackend) fdCommandLocked(ctx context.Context, args []string) *exec.Cmd {
+func (b *linuxBackend) fdCommandLocked(ctx context.Context, args []string, extra ...*os.File) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bwrapExecPath, args...)
 	cmd.Args[0] = "bwrap"
 	// The same *os.File is shared by all commands: os/exec duplicates it into
 	// the child and never closes ExtraFiles, so no descriptor accumulates.
-	cmd.ExtraFiles = []*os.File{b.exe.f}
+	cmd.ExtraFiles = append([]*os.File{b.exe.f}, extra...)
 	cmd.Env = bwrapHostEnv()
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
 }
 
-// trustedHelper verifies a helper binary and returns the path that is bound
-// into the sandbox. Helpers must not live inside the workspace the child can
-// write, and every component must pass the owner/permission policy.
-func (b *linuxBackend) trustedHelper(name, override, workDir string) (string, error) {
+// helperFile verifies a helper binary and returns it, held open for the life
+// of the backend. Helpers must not live inside a workspace the child can
+// write, and every component must pass the owner/permission policy. A cached
+// helper whose file changed, or whose path now names another file, is refused
+// until the agent is restarted.
+func (b *linuxBackend) helperFile(name, override, guardDir string) (*trustedFile, error) {
 	path := override
 	if path == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return "", fmt.Errorf("locate the agent executable: %w", err)
+			return nil, fmt.Errorf("locate the agent executable: %w", err)
 		}
 		path = filepath.Join(filepath.Dir(exe), name)
 	}
 	canon, err := canonicalDir(path)
 	if err != nil {
-		return "", fmt.Errorf("isolation helper %s is missing or not trusted: %w", name, err)
+		return nil, fmt.Errorf("isolation helper %s is missing or not trusted: %w", name, err)
+	}
+	if guardDir != "" {
+		if wd, werr := filepath.EvalSymlinks(guardDir); werr == nil && pathWithin(canon, wd) {
+			return nil, untrusted("isolation helper %s overlaps the sandbox workspace", canon)
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, b.unavailableLocked()
+	}
+	if tf, ok := b.helpers[canon]; ok {
+		if err := tf.stillSame(); err != nil {
+			return nil, err
+		}
+		if err := tf.pathStillBound(); err != nil {
+			return nil, err
+		}
+		return tf, nil
 	}
 	tf, err := openTrusted(canon, b.cfg.helperPolicy)
 	if err != nil {
-		return "", fmt.Errorf("isolation helper %s rejected: %w", name, err)
+		return nil, fmt.Errorf("isolation helper %s rejected: %w", name, err)
 	}
-	defer tf.close()
-	if workDir != "" {
-		if wd, werr := filepath.EvalSymlinks(workDir); werr == nil && pathWithin(canon, wd) {
-			return "", untrusted("isolation helper %s overlaps the sandbox workspace", canon)
+	b.helpers[canon] = tf
+	return tf, nil
+}
+
+func (b *linuxBackend) limiterFile(writableDir string) (*trustedFile, error) {
+	path := b.cfg.limiter
+	if path == "" {
+		path = limiterOverride
+	}
+	return b.helperFile(limiterBinary, path, writableDir)
+}
+
+// supportsBindFD reports whether the verified bubblewrap implements
+// --ro-bind-fd (bubblewrap 0.10.0 and later). It is detected once, by asking
+// the verified binary itself.
+func (b *linuxBackend) supportsBindFD() bool {
+	if b.cfg.bindFD != nil {
+		return *b.cfg.bindFD
+	}
+	b.bindFDOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd, err := b.bwrapCommand(ctx, []string{"--help"})
+		if err != nil {
+			return
 		}
+		out, _ := cmd.CombinedOutput()
+		b.bindFD = bytes.Contains(out, []byte("--ro-bind-fd"))
+	})
+	return b.bindFD
+}
+
+// openTargetFD opens the sandbox target without following a final symlink and
+// checks the opened descriptor.
+func openTargetFD(abs string) (*os.File, error) {
+	canon, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
 	}
-	return canon, nil
+	fd, err := unix.Open(canon, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open sandbox target: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o111 == 0 {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("sandbox target must be an executable regular file")
+	}
+	return os.NewFile(uintptr(fd), canon), nil
 }
 
 func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, args ...string) (*exec.Cmd, error) {
@@ -217,24 +292,67 @@ func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, a
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return nil, fmt.Errorf("sandbox target must be an executable regular file")
 	}
-	limiterPath := b.cfg.limiter
-	if limiterPath == "" {
-		limiterPath = limiterOverride
-	}
 	// A helper inside a writable workspace could be rewritten by the child.
 	guardDir := ""
 	if p.WritableWorkspace {
 		guardDir = p.WorkDir
 	}
-	limiter, err := b.trustedHelper(limiterBinary, limiterPath, guardDir)
+	lf, err := b.limiterFile(guardDir)
 	if err != nil {
 		return nil, err
 	}
+	return b.wrap(ctx, p, lf, nil, abs, args)
+}
+
+// wrap assembles the bwrap command. When bubblewrap supports --ro-bind-fd the
+// limiter and the target are passed as open descriptors, so bubblewrap mounts
+// exactly the files that were verified and never re-resolves a path. Without
+// it, path binds are used only when the limiter (and a verified target) sit in
+// a root-owned install; otherwise the backend refuses.
+func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile, abs string, args []string) (*exec.Cmd, error) {
 	if err := validateWorkspaceMasksNoFollow(p.WorkDir, p.MaskedDirs, p.MaskedFiles); err != nil {
 		return nil, err
 	}
-
-	bwrapArgs := buildBwrapArgs(p, limiter, abs, args...)
+	if b.supportsBindFD() {
+		var targetFile *os.File
+		perCall := tgt == nil
+		if perCall {
+			f, err := openTargetFD(abs)
+			if err != nil {
+				return nil, err
+			}
+			targetFile = f
+		} else {
+			targetFile = tgt.f
+		}
+		// Descriptor numbers in the child: 3 is bwrap, 4 the limiter, 5 the target.
+		bwrapArgs := buildBwrapArgsBinds(p, fileBind{fd: 4}, fileBind{fd: 5}, args...)
+		cmd, err := b.bwrapCommand(ctx, bwrapArgs, lf.f, targetFile)
+		if err != nil {
+			if perCall {
+				_ = targetFile.Close()
+			}
+			return nil, err
+		}
+		if perCall {
+			// The per-call descriptor is released when the command'"'"'s context ends
+			// (and, at the latest, by the os.File finalizer).
+			context.AfterFunc(ctx, func() { _ = targetFile.Close() })
+		}
+		return cmd, nil
+	}
+	if !lf.systemOwned {
+		return nil, fmt.Errorf("%w: bubblewrap does not support --ro-bind-fd and helper %s is not in a root-owned install; refusing a path-based bind",
+			ErrUnavailable, lf.path)
+	}
+	targetPath := abs
+	if tgt != nil {
+		if !tgt.systemOwned {
+			return nil, fmt.Errorf("%w: bubblewrap does not support --ro-bind-fd and %s is not in a root-owned install", ErrUnavailable, tgt.path)
+		}
+		targetPath = tgt.path
+	}
+	bwrapArgs := buildBwrapArgsBinds(p, fileBind{path: lf.path}, fileBind{path: targetPath}, args...)
 	return b.bwrapCommand(ctx, bwrapArgs)
 }
 
@@ -295,7 +413,11 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 		probePath = probeOverride
 	}
 	// Verify the probe before anything is started on its behalf.
-	probe, err := b.trustedHelper(probeBinary, probePath, "")
+	probeFile, err := b.helperFile(probeBinary, probePath, "")
+	if err != nil {
+		return err
+	}
+	limiterFile, err := b.limiterFile("")
 	if err != nil {
 		return err
 	}
@@ -397,7 +519,7 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 
 	proveCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd, err := b.Wrap(proveCtx, Profile{
+	cmd, err := b.wrap(proveCtx, Profile{
 		WorkDir:           workspace,
 		WritableWorkspace: mode == proofproto.ModeWritable,
 		MaskedDirs:        []string{maskedDir},
@@ -405,7 +527,7 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 		Env:               envEntries,
 		MemoryLimitBytes:  mem,
 		ProcessLimit:      proofProcesses,
-	}, probe, arg)
+	}, limiterFile, probeFile, probeFile.path, []string{arg})
 	if err != nil {
 		return err
 	}

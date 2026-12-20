@@ -71,6 +71,10 @@ type trustedFile struct {
 	f    *os.File
 	path string // canonical path used for verification (diagnostics + replacement check)
 	id   fileID
+	// systemOwned is true when the file and every directory on its path are
+	// owned by root (TRUSTED_SYSTEM_INSTALL). When false the install is
+	// protected only against principals other than its owning user.
+	systemOwned bool
 }
 
 func (t *trustedFile) close() error {
@@ -110,7 +114,7 @@ func untrusted(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUntrusted, fmt.Sprintf(format, args...))
 }
 
-// checkOwnerAndMode applies the policy to one fstat result.
+// checkDir applies the policy to one directory fstat result.
 func (p trustPolicy) checkDir(path string, st *unix.Stat_t) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return untrusted("%s is not a directory", path)
@@ -207,6 +211,7 @@ func openTrusted(path string, pol trustPolicy) (*trustedFile, error) {
 		return nil, err
 	}
 
+	systemOwned := st.Uid == 0
 	cur := ""
 	for i, name := range parts {
 		last := i == len(parts)-1
@@ -235,6 +240,9 @@ func openTrusted(path string, pol trustPolicy) (*trustedFile, error) {
 		if err := unix.Fstat(fd, &st); err != nil {
 			closeDir()
 			return nil, err
+		}
+		if st.Uid != 0 {
+			systemOwned = false
 		}
 		if last {
 			if err := pol.checkFile(cur, &st); err != nil {
@@ -267,7 +275,7 @@ func openTrusted(path string, pol trustPolicy) (*trustedFile, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &trustedFile{f: f, path: path, id: idFromStat(&st)}, nil
+	return &trustedFile{f: f, path: path, id: idFromStat(&st), systemOwned: systemOwned}, nil
 }
 
 // canonicalDir resolves symlinks in the directory part of path only. The final

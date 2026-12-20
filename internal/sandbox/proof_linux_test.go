@@ -189,6 +189,7 @@ func TestLinuxSandboxLocksIntermediateParentsReadOnly(t *testing.T) {
 import (
 	"fmt"
 	"os"
+	"syscall"
 )
 
 func main() {
@@ -283,16 +284,26 @@ func TestLinuxSandboxDoesNotLeakHostSecrets(t *testing.T) {
 import (
 	"fmt"
 	"os"
+	"syscall"
 )
 
 func main() {
 	for _, e := range os.Environ() {
 		fmt.Println("ENV", e)
 	}
-	ents, _ := os.ReadDir("/proc/self/fd")
-	for _, e := range ents {
-		if l, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil {
-			fmt.Println("FD", e.Name(), l)
+	// Raw syscalls: os.ReadDir would start the runtime poller, which opens
+	// its own epoll descriptor and would be reported as a leak.
+	dfd, err := syscall.Open("/proc/self/fd", syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		fmt.Println("FDERR", err)
+		return
+	}
+	buf := make([]byte, 8192)
+	n, _ := syscall.ReadDirent(dfd, buf)
+	_, _, names := syscall.ParseDirent(buf[:n], -1, nil)
+	for _, name := range names {
+		if name != "." && name != ".." && name != fmt.Sprint(dfd) {
+			fmt.Println("FD", name)
 		}
 	}
 }
@@ -323,13 +334,16 @@ func main() {
 	if strings.Contains(text, marker) || strings.Contains(text, "NABD_") || strings.Contains(text, "GITHUB_TOKEN") {
 		t.Fatalf("security failure: host secret visible inside the sandbox:\n%s", text)
 	}
+	if strings.Contains(text, "FDERR") {
+		t.Fatalf("test setup: descriptor listing failed:\n%s", text)
+	}
 	if !strings.Contains(text, "ENV HOME=/tmp") {
 		t.Fatalf("sandbox environment is missing the profile variable:\n%s", text)
 	}
 	for _, line := range strings.Split(text, "\n") {
 		if strings.HasPrefix(line, "FD ") {
 			f := strings.Fields(line)
-			if f[1] != "0" && f[1] != "1" && f[1] != "2" {
+			if len(f) != 2 || (f[1] != "0" && f[1] != "1" && f[1] != "2") {
 				t.Fatalf("security failure: inherited descriptor reached the sandboxed program: %s", line)
 			}
 		}

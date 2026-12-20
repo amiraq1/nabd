@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$(go test ./internal/sandbox/... ./internal/tools/... -count=1 -v \
-            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
+            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestGoVerifyFailsClosedForMissingAndUntrustedBwrap|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::isolation tests were skipped; bwrap or user namespaces are missing"
@@ -129,12 +129,31 @@ jobs:
             TestGoVerifySandboxEnforcesMemoryLimit \
             TestGoVerifySandboxCancellationKillsTheWholeTree \
             TestGoVerifyFailsClosedWhenBubblewrapDisappears \
+            TestGoVerifyFailsClosedForMissingAndUntrustedBwrap \
             TestLinuxSandboxProof; do
             if ! grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out"; then
               echo "::error::required isolation test did not pass: ${name}"
               exit 1
             fi
           done
+
+      # Evidence for the isolation proofs: kernel, distribution, LSM and
+      # namespace settings, plus the exact bubblewrap in use. Read-only; nothing
+      # on the runner is changed.
+      - name: sandbox environment evidence
+        run: |
+          uname -a
+          uname -m
+          go version
+          cat /etc/os-release
+          cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || true
+          cat /proc/sys/user/max_user_namespaces 2>/dev/null || true
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          (sudo aa-status 2>/dev/null || aa-status 2>/dev/null || echo "aa-status unavailable") | head -n 20
+          command -v bwrap
+          ls -l "$(command -v bwrap)"
+          bwrap --version
+          bwrap --help 2>&1 | grep -c -- "--ro-bind-fd" || true
 
       # Phase A: bubblewrap trust chain, descriptor-bound execution and the
       # structured behavioural proof. Every named test must pass; a skip, a
@@ -169,10 +188,34 @@ jobs:
             TestSandboxHostEnvIsHardened \
             TestSandboxDoesNotLeakHostSecrets \
             TestSandboxUnavailableBackendFailsClosed \
+            TestSandboxBindsHelpersByDescriptor \
+            TestSandboxOldBubblewrapRequiresSystemInstall \
             TestLinuxSandboxDoesNotLeakHostSecrets \
             TestLinuxSandboxProof; do
             grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
           done
+
+      # Regression proof for the PATH-planted fake bwrap. The same black-box
+      # test file runs against the audited baseline commit, where the weakness
+      # MUST reproduce, and against this tree, where it MUST NOT. The mode is
+      # passed on the command line of each run only, never in the runner
+      # environment, and nothing is added to the baseline history.
+      - name: regression, planted fake bwrap (baseline vulnerable, Phase A secure)
+        run: |
+          set -euo pipefail
+          BASE=94ad7bfed590d953d904addbee821961e9881782
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base_dir="${RUNNER_TEMP}/nabd-baseline"
+          git worktree add --detach "$base_dir" "$BASE"
+          mkdir -p "$base_dir/internal/sandbox/regress"
+          cp internal/sandbox/regress/regress_linux_test.go "$base_dir/internal/sandbox/regress/"
+          ( cd "$base_dir" && NABD_REGRESSION_MODE=baseline go test ./internal/sandbox/regress -count=1 -v -run '^TestFakeBwrapOnPATH$' ) | tee "${RUNNER_TEMP}/regress-baseline.log"
+          grep -qE "^--- PASS: TestFakeBwrapOnPATH " "${RUNNER_TEMP}/regress-baseline.log"
+          grep -q "VULNERABLE BEHAVIOUR DETECTED" "${RUNNER_TEMP}/regress-baseline.log"
+          NABD_REGRESSION_MODE=phase-a go test ./internal/sandbox/regress -count=1 -v -run '^TestFakeBwrapOnPATH$' | tee "${RUNNER_TEMP}/regress-phase-a.log"
+          grep -qE "^--- PASS: TestFakeBwrapOnPATH " "${RUNNER_TEMP}/regress-phase-a.log"
+          if grep -qE "^[[:space:]]*--- SKIP" "${RUNNER_TEMP}/regress-baseline.log" "${RUNNER_TEMP}/regress-phase-a.log"; then exit 1; fi
+          git worktree remove --force "$base_dir"
 
       # NB-MCP-01: the MCP process lifecycle proofs must run and pass by name.
       # `-run '^TestSandboxMCP'` selects them, and the loop below fails the job

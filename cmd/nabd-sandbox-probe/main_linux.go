@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -96,27 +97,57 @@ func main() {
 	}
 }
 
+// listFDs lists open descriptor numbers using raw system calls. os.ReadDir
+// would initialise the Go runtime poller, which itself opens an epoll
+// descriptor and an eventfd, and those would be mistaken for inherited ones.
+func listFDs() ([]int, error) {
+	dfd, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dfd)
+	var fds []int
+	buf := make([]byte, 8192)
+	for {
+		n, err := unix.ReadDirent(dfd, buf)
+		if err != nil {
+			return nil, err
+		}
+		if n <= 0 {
+			break
+		}
+		_, _, names := unix.ParseDirent(buf[:n], -1, nil)
+		for _, name := range names {
+			if name == "." || name == ".." {
+				continue
+			}
+			v, err := strconv.Atoi(name)
+			if err != nil {
+				return nil, fmt.Errorf("unexpected entry %q in /proc/self/fd", name)
+			}
+			if v != dfd {
+				fds = append(fds, v)
+			}
+		}
+	}
+	return fds, nil
+}
+
 // checkFDs rejects any inherited descriptor above stderr. The limiter closes
 // them; the verified-bwrap descriptor must not reach the sandboxed program.
 func checkFDs(c *collector) {
-	entries, err := os.ReadDir("/proc/self/fd")
+	fds, err := listFDs()
 	if err != nil {
 		c.add("proc.fds_clean", false, "cannot list /proc/self/fd: %v", err)
 		return
 	}
-	var leaked []string
-	for _, e := range entries {
-		if e.Name() == "0" || e.Name() == "1" || e.Name() == "2" {
-			continue
+	var leaked []int
+	for _, fd := range fds {
+		if fd > 2 {
+			leaked = append(leaked, fd)
 		}
-		// The directory handle used for this listing is already closed, so its
-		// own entry no longer resolves and is ignored.
-		if _, err := os.Readlink("/proc/self/fd/" + e.Name()); err != nil {
-			continue
-		}
-		leaked = append(leaked, e.Name())
 	}
-	sort.Strings(leaked)
+	sort.Ints(leaked)
 	c.add("proc.fds_clean", len(leaked) == 0, "inherited descriptors: %v", leaked)
 }
 

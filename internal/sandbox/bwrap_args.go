@@ -8,7 +8,27 @@ import (
 	"strings"
 )
 
+// fileBind names the source of a read-only single-file bind. With fd > 0 the
+// source is a descriptor passed to bwrap (--ro-bind-fd), which bubblewrap
+// mounts without re-resolving any path; otherwise it is a path that bwrap
+// opens itself.
+type fileBind struct {
+	path string
+	fd   int
+}
+
+func (f fileBind) args(dest string) []string {
+	if f.fd > 0 {
+		return []string{"--ro-bind-fd", strconv.Itoa(f.fd), dest}
+	}
+	return []string{"--ro-bind", f.path, dest}
+}
+
 func buildBwrapArgs(p Profile, limiter, absTarget string, args ...string) []string {
+	return buildBwrapArgsBinds(p, fileBind{path: limiter}, fileBind{path: absTarget}, args...)
+}
+
+func buildBwrapArgsBinds(p Profile, limiter, target fileBind, args ...string) []string {
 	// The child sees an almost empty root filesystem and a detached session:
 	// no controlling terminal (--new-session), no host /etc or /home, no network
 	// namespace, and sensitive workspace entries masked below.
@@ -24,9 +44,9 @@ func buildBwrapArgs(p Profile, limiter, absTarget string, args ...string) []stri
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
-		"--ro-bind", limiter, "/nabd/limiter",
-		"--ro-bind", absTarget, "/nabd/target",
 	}
+	bwrapArgs = append(bwrapArgs, limiter.args("/nabd/limiter")...)
+	bwrapArgs = append(bwrapArgs, target.args("/nabd/target")...)
 	if p.WritableWorkspace {
 		bwrapArgs = append(bwrapArgs, "--bind", p.WorkDir, "/workspace")
 	} else {
