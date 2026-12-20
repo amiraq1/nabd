@@ -782,3 +782,30 @@ func TestSandboxOldBubblewrapRequiresSystemInstall(t *testing.T) {
 		t.Fatalf("security failure: a path-based helper bind was allowed for a user-owned install: %v", err)
 	}
 }
+
+// TestSandboxTargetDescriptorSurvivesCancellation guards against closing the
+// target descriptor while a command that uses it is still being started (a
+// data race under -race when the context ends at the wrong moment).
+func TestSandboxTargetDescriptorSurvivesCancellation(t *testing.T) {
+	limiter, probe := helpersFor(t)
+	fake := buildProgram(t, t.TempDir(), "bwrap", programOriginal, "")
+	cfg := testConfig(fake)
+	cfg.limiter = limiter
+	b := newTestBackend(t, cfg)
+	before := openFDCount(t)
+	for i := 0; i < 30; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cmd, err := b.Wrap(ctx, Profile{WorkDir: t.TempDir(), MemoryLimitBytes: 1 << 30, ProcessLimit: 8}, probe)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		go cancel()
+		_ = cmd.Run()
+		cancel()
+	}
+	if got := openFDCount(t); got > before+2 {
+		t.Fatalf("target descriptors accumulate per call: before=%d after=%d", before, got)
+	}
+}
+

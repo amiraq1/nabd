@@ -189,6 +189,7 @@ jobs:
             TestSandboxDoesNotLeakHostSecrets \
             TestSandboxUnavailableBackendFailsClosed \
             TestSandboxBindsHelpersByDescriptor \
+            TestSandboxTargetDescriptorSurvivesCancellation \
             TestSandboxOldBubblewrapRequiresSystemInstall \
             TestLinuxSandboxDoesNotLeakHostSecrets \
             TestLinuxSandboxProof; do

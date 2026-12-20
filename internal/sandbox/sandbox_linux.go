@@ -79,6 +79,8 @@ type linuxBackend struct {
 	resolveErr error
 	closed     bool
 	helpers    map[string]*trustedFile // verified helper binaries, keyed by canonical path
+	targets    map[string]*trustedFile // descriptors of sandbox targets (not policy-verified)
+	retired    []*trustedFile          // superseded target descriptors, closed by Close
 
 	bindFDOnce sync.Once
 	bindFD     bool
@@ -87,7 +89,7 @@ type linuxBackend struct {
 func current() Backend { return newLinuxBackend(productionConfig()) }
 
 func newLinuxBackend(cfg backendConfig) *linuxBackend {
-	b := &linuxBackend{cfg: cfg, helpers: map[string]*trustedFile{}}
+	b := &linuxBackend{cfg: cfg, helpers: map[string]*trustedFile{}, targets: map[string]*trustedFile{}}
 	b.exe, b.resolveErr = resolveBwrap(cfg.getenv, cfg.candidates, cfg.bwrapPolicy)
 	return b
 }
@@ -109,6 +111,14 @@ func (b *linuxBackend) Close() error {
 		_ = h.close()
 		delete(b.helpers, k)
 	}
+	for k, h := range b.targets {
+		_ = h.close()
+		delete(b.targets, k)
+	}
+	for _, h := range b.retired {
+		_ = h.close()
+	}
+	b.retired = nil
 	return err
 }
 
@@ -260,12 +270,29 @@ func (b *linuxBackend) supportsBindFD() bool {
 	return b.bindFD
 }
 
-// openTargetFD opens the sandbox target without following a final symlink and
-// checks the opened descriptor.
-func openTargetFD(abs string) (*os.File, error) {
+// targetFile returns a held descriptor for an arbitrary sandbox target. The
+// file is opened without following a final symlink and checked on the
+// descriptor. Descriptors are cached per canonical path and released by Close:
+// closing a descriptor while another goroutine is still starting a command
+// that uses it would race, so nothing is closed earlier. A target whose
+// content or path binding changed gets a fresh descriptor; the superseded one
+// stays open (retired) until Close.
+func (b *linuxBackend) targetFile(abs string) (*os.File, error) {
 	canon, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, b.unavailableLocked()
+	}
+	if tf, ok := b.targets[canon]; ok {
+		if tf.pathStillBound() == nil && tf.stillSame() == nil {
+			return tf.f, nil
+		}
+		b.retired = append(b.retired, tf)
+		delete(b.targets, canon)
 	}
 	fd, err := unix.Open(canon, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -276,7 +303,9 @@ func openTargetFD(abs string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("sandbox target must be an executable regular file")
 	}
-	return os.NewFile(uintptr(fd), canon), nil
+	tf := &trustedFile{f: os.NewFile(uintptr(fd), canon), path: canon, id: idFromStat(&st)}
+	b.targets[canon] = tf
+	return tf.f, nil
 }
 
 func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, args ...string) (*exec.Cmd, error) {
@@ -317,9 +346,8 @@ func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile
 	}
 	if b.supportsBindFD() {
 		var targetFile *os.File
-		perCall := tgt == nil
-		if perCall {
-			f, err := openTargetFD(abs)
+		if tgt == nil {
+			f, err := b.targetFile(abs)
 			if err != nil {
 				return nil, err
 			}
@@ -331,15 +359,7 @@ func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile
 		bwrapArgs := buildBwrapArgsBinds(p, fileBind{fd: 4}, fileBind{fd: 5}, args...)
 		cmd, err := b.bwrapCommand(ctx, bwrapArgs, lf.f, targetFile)
 		if err != nil {
-			if perCall {
-				_ = targetFile.Close()
-			}
 			return nil, err
-		}
-		if perCall {
-			// The per-call descriptor is released when the command'"'"'s context ends
-			// (and, at the latest, by the os.File finalizer).
-			context.AfterFunc(ctx, func() { _ = targetFile.Close() })
 		}
 		return cmd, nil
 	}
