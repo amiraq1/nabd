@@ -1,62 +1,113 @@
 # Phase A audit: Bubblewrap trust hardening
 
-Branch: `security/phase-a-bubblewrap-trust`. Baseline: `94ad7bfed590d953d904addbee821961e9881782` (clean tree, equal to `origin/main` at the start).
+Branch `security/phase-a-bubblewrap-trust`, PR #74 (open, not merged).
+Baseline `94ad7bfed590d953d904addbee821961e9881782`. Evidence commit `5e45456`.
+Go: `go.mod` requires 1.27.5; CI runs 1.27.5; the authoring machine runs 1.27.3 and downloads the 1.27.5 toolchain on demand.
 
-## Verdict
+## Verdict: CONDITIONAL PASS
 
-**BLOCKED (not PASS).** The implementation is complete and compiles for linux/amd64, linux/arm64, android/arm64 and windows/amd64. All platform-independent tests pass on Windows. The Linux-only tests (trust policy, descriptor-bound execution, fake-bwrap rejection, real Bubblewrap proof) were **not executed** in the authoring environment because WSL is broken there (`ext4.vhdx` missing) and no Docker is installed. They must run green in GitHub CI (amd64 and arm64) before Phase A can be declared PASS. Nothing in this document claims a result that was not observed.
+Conditions that remain open are listed under "Residual risks" and "Not verified". `PASS` is withheld because the line-by-line human review of the security files is not complete (see A. Review) and because two accepted risks remain.
+
+## Evidence (CI run 50645673875, commit 5e45456)
+
+| Check | Linux AMD64 | Linux ARM64 | Windows AMD64 |
+|---|---|---|---|
+| gofmt, go vet, go mod verify | VERIFIED | VERIFIED | VERIFIED |
+| go test ./... | VERIFIED | VERIFIED | VERIFIED |
+| go test -race -short ./... -p 2 | VERIFIED (sandbox, regress, tools ok) | VERIFIED | NOT APPLICABLE |
+| Named Phase A gate (33 tests, fails on skip) | VERIFIED | VERIFIED | NOT APPLICABLE |
+| Real-bubblewrap isolation proof, go_verify and MCP tests | VERIFIED (no skip) | VERIFIED (no skip) | NOT APPLICABLE |
+| Baseline-vs-Phase-A fake-bwrap regression | VERIFIED | VERIFIED | NOT APPLICABLE |
+| staticcheck | VERIFIED | VERIFIED | n/a |
+| govulncheck (4 targets, with and without dev tag) | VERIFIED | VERIFIED | n/a |
+| Cross builds (linux amd64/arm64, android arm64, windows amd64), release-tag check | VERIFIED | VERIFIED | n/a |
+
+Environment (both runners): Ubuntu 26.04.1, kernel 7.0.0 (aws on amd64, azure on aarch64), AppArmor loaded, bubblewrap 0.11.1 at `/usr/bin/bwrap` mode 0755 root:root (not setuid), `bwrap --help` advertises `--ro-bind-fd`. Execution through `/proc/self/fd/3` and `--ro-bind-fd` worked under that AppArmor configuration: the real proof passed on both architectures. No sysctl or AppArmor setting was changed.
+
+Fake-bwrap regression output (same black-box test file, both architectures):
+
+| Version | Fake-bwrap behaviour | Execution gate | Log line |
+|---|---|---|---|
+| Baseline 94ad7bf | selected, executed, output accepted | Prove returned nil | `BASELINE: VULNERABLE BEHAVIOUR DETECTED` (`available=true prove_err=<nil> fake_executed=true`) |
+| Phase A | not selected, not executed | closed by trust policy / genuine bwrap only | `PHASE_A: FAKE BWRAP REJECTED` (`fake_executed=false`) |
+
+On Phase A the run reports `available=true prove_err=<nil>` because the runner has a genuine root-owned bwrap that passes the full proof; the assertion is that the planted fake never ran.
 
 ## Findings
 
-| ID | Severity | Location (baseline) | Scenario | Fix |
-|---|---|---|---|---|
-| A-01 | High | `sandbox_linux.go` `current()` (`exec.LookPath("bwrap")`) | A writable directory early in `PATH` supplies a fake `bwrap`; it becomes the isolation backend and the proof. | PATH is never consulted. Fixed candidates `/usr/bin/bwrap`, `/bin/bwrap`, or `NABD_BWRAP_PATH`, all under one root-owner policy; no fallback after a rejection. |
-| A-02 | High | `Wrap`/`Prove` (`exec.CommandContext(b.bwrapPath())`) | Path verified or resolved, then executed by path later (TOCTOU). | Component-wise `openat(O_NOFOLLOW)` + `fstat` on the opened descriptors. The held descriptor is executed via `/proc/self/fd/3`. Pre-run `fstat` and path-identity check. |
-| A-03 | High | `Prove` (`strings.Contains(out, "sandbox-proof-ok")`) | A fake backend prints the string; no namespace exists. | Structured, nonce-bound JSON report verified by the host against its own namespace ids, canary, listener, limits (`internal/sandbox/proofproto`). |
-| A-04 | Medium | `siblingBinary` | Helper only checked for "regular, executable"; any owner, any permissions, symlinks followed; could sit inside the writable workspace. | Same no-follow policy (owner root or euid, no group/other write, ELF), and rejected when inside a writable workspace. |
-| A-05 | Medium | `bwrapHostEnv` | Host `PATH` and `TMPDIR` forwarded to bwrap. | Fixed `PATH=/usr/bin:/bin`; only validated `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`. |
-| A-06 | Low | `nabd-limit` | An inherited descriptor (now the verified bwrap fd) could reach the sandboxed target. | `close_range(3, ~0)` before exec, asserted by the probe (`proc.fds_clean`). |
-| A-07 | Low | probe | Probe checked only network ns id, no canary/ns/mask/env checks. | Added the checks listed under "Behavioural proof". |
-
-## Implementation
-
-Added: `internal/sandbox/trust_linux.go`, `internal/sandbox/proofproto/proofproto.go`, `internal/sandbox/trust_linux_test.go`, `internal/sandbox/proof_verify_test.go`, this report.
-Modified: `internal/sandbox/sandbox_linux.go`, `bwrap_args.go`, `sandbox.go` (reason + descriptor release), `cmd/nabd-sandbox-probe/main_linux.go`, `cmd/nabd-limit/main_linux.go`, `proof_linux_test.go`, `internal/tools/go_verify_sandbox_limits_linux_test.go`, `.github/workflows/ci.yml`, `docs/THREAT_MODEL.md`, `docs/SECCOMP_ARCH.md`.
-
-Decisions:
-
-- **Execution through `/proc/self/fd/3`, not `execveat`.** `os/exec` offers no `execveat(AT_EMPTY_PATH)`. `ExtraFiles[0]` becomes fd 3 in the child before `execve`, so the path names the verified open file. This keeps the dynamic loader behaviour of a normal ELF (no memfd). The descriptor is owned by the backend (one per backend, shared by all commands, `Close()` releases it), so callers of `Wrap` cannot leak it.
-- **Replacement is refused, not tolerated.** If the installed path no longer names the verified inode, `Wrap` fails until the agent restarts and re-proves. A package upgrade during a session therefore disables execution; this was chosen over silently running an unproven file.
-- **Policy.** bwrap: owner root. Helpers: owner root or the euid that owns the agent. Directories on the path: trusted owner, no group/other write except sticky. setuid accepted only for root-owned files (distribution packaging); setgid rejected.
-- **Test seams.** Policies and candidate paths are injected through the unexported `backendConfig` / `newLinuxBackend`. Production uses `productionConfig()`. `SetHelpersForTesting` (pre-existing, exported) still exists but its paths go through the helper policy.
-- **Existing test changed.** `TestGoVerifyFailsClosedWhenBubblewrapDisappears` simulated loss of bwrap by emptying `PATH`; PATH no longer matters, so it now sets `NABD_BWRAP_PATH` to a missing file. The assertions are unchanged.
-
-## Behavioural proof
-
-Two runs (`ro`, `rw` workspace). Required checks: `ns.{net,pid,mnt,user,ipc,uts}`, `net.dial_blocked`, `net.loopback_only`, `fs.etc_hidden`, `fs.sensitive_hidden`, `fs.canary_hidden`, `fs.root_readonly`, `fs.nabd_readonly`, `fs.tmp_writable`, `fs.masked_file_hidden`, `fs.masked_dir_hidden`, `fs.workspace_readonly` (ro) / `fs.workspace_writable` (rw), `rlimit.{as,nproc,core}`, `proc.fds_clean`, `env.exact`. The host rejects missing, duplicate, extra or failed checks, wrong nonce/version/mode, unknown JSON fields, trailing data, and raw observations that contradict its own facts. `RLIMIT_AS` bounds virtual address space, not RSS.
-
-## Test matrix
-
-| Test | Expected | Actual | Result |
+| ID | Severity | Status | Summary |
 |---|---|---|---|
-| `TestSandboxProofAcceptsCompleteReport`, `...RejectsHostNamespace`, `...RejectsVisibleHostCanary`, `...RejectsHostNetworkAccess`, `...VerifiesResourceLimits`, `TestSandboxFailsClosedWhenProofIsIncomplete` | pass | passed (windows/amd64, `go test ./internal/sandbox/...`) | PASS (local) |
-| `go test ./internal/tools/...` | pass | passed on windows/amd64 | PASS (local) |
-| `TestSandboxIgnoresMaliciousPATHBwrap`, `TestSandboxExplicitBwrapPathGetsNoExtraTrust`, `TestSandboxRejectsUntrustedBwrapPermissions`, `TestSandboxRejectsUntrustedBwrapParentDirectory` | pass | not run (Linux only) | BLOCKED |
-| `TestSandboxExecUsesVerifiedFileDescriptor`, `TestSandboxRejectsReplacedBwrapPath`, `TestSandboxClosesHandlesOnSuccessFailureAndCancel`, `TestSandboxRunsDynamicELFFromVerifiedFileDescriptor` | pass | not run | BLOCKED |
-| `TestSandboxRejectsFakeBwrapProof`, `TestSandboxRejectsUntrustedProbeBinary`, `TestSandboxRejectsUntrustedLimiterBinary`, `TestSandboxHostEnvIsHardened`, `TestSandboxDoesNotLeakHostSecrets`, `TestSandboxUnavailableBackendFailsClosed` | pass | not run | BLOCKED |
-| `TestLinuxSandboxProof`, `TestLinuxSandboxDoesNotLeakHostSecrets` (real bwrap) | pass, not skipped | not run | BLOCKED |
-| `TestSandboxUnavailableKeepsRestrictedToolsDisabled` (pre-existing, tools) | pass | passed on windows/amd64 | PASS (local) |
-| Cross-build / `go vet` linux/amd64, linux/arm64, android/arm64, windows/amd64 | clean | see final command output in the session summary | see below |
-| `go test -race`, `govulncheck`, `staticcheck` | pass | not run locally | BLOCKED |
+| A-01 | High | VERIFIED | `exec.LookPath("bwrap")`: PATH-planted fake becomes the backend. Fixed: fixed candidates, root-owner policy, no fallback. Proven by the baseline/Phase A regression. |
+| A-02 | High | VERIFIED | Path verified then executed by path (TOCTOU). Fixed: component-wise `openat(O_NOFOLLOW)` + `fstat`, execution via the held descriptor `/proc/self/fd/3`. `TestSandboxExecUsesVerifiedFileDescriptor` runs the original file after the path was replaced. |
+| A-03 | High | VERIFIED | `sandbox-proof-ok` text accepted as proof. Fixed: nonce-bound structured report verified against host facts. |
+| A-04 | Medium | VERIFIED | Helpers only checked as "regular, executable". Fixed: same no-follow policy, ELF check, not inside a writable workspace. |
+| A-05 | Medium | VERIFIED | Host PATH/TMPDIR forwarded to bwrap. Fixed: fixed PATH, validated locale variables only. |
+| A-06 | Low | VERIFIED | Inherited descriptors could reach the target. Fixed: `close_range` in `nabd-limit`; probe check `proc.fds_clean`. |
+| A-07 | Low | VERIFIED | Probe covered too little. Fixed: six namespaces, canary, errno-explained dial failure, interfaces, rlimits, masks, env. |
+| A-08 | Medium | VERIFIED | The first fd check used `os.ReadDir`, which starts the runtime poller (epoll fd + eventfd) and would have reported its own descriptors as a leak. Replaced by raw `getdents`. |
+| A-09 | High | VERIFIED | `--ro-bind` of limiter/target re-resolved by path inside bwrap. Fixed: `--ro-bind-fd` when bwrap supports it (>= 0.10, detected by asking the verified binary). Older bwrap: refuse unless the limiter sits in a fully root-owned install. See TOCTOU assessment. |
+| A-10 | Medium | VERIFIED | Missing evidence that the fix targets the real cause. Added the black-box regression run against the baseline commit (worktree, nothing added to its history). |
+| A-11 | High | VERIFIED | Per-command descriptor lifecycle race, see below. |
+| A-12 | Medium | VERIFIED | Mask check accepted `EACCES` blindly. Now requires an unmasked sibling to be readable with the exact host-written content (positive control) and the masked path to be the `/dev/null` character device 1:3. Unit tests cover missing sibling, wrong sibling, and non-devnull. |
+| A-13 | Low | VERIFIED | The govulncheck artifact upload failed with "no files" when an earlier step failed, adding a misleading second error. Now `if-no-files-found: warn`; the scan step still fails on findings. |
+
+Other test and design problems found by CI and fixed: nodev `/dev/null` mount (masked `.env` cannot be opened, reads as EACCES); bwrap exports `PWD` for `--chdir` (environment proof now expects exactly `HOME` + `PWD=/workspace`); the replaced-path check now runs before the in-place-modification check, since renaming over a file also changes the old inode's ctime.
+
+### A-11: per-command descriptor lifecycle race
+
+- Evidence: CI run 50644330794, `go test -race`, both architectures. `(*linuxBackend).wrap.func1` calling `os.(*File).Close` raced with `os.startProcess` -> `os.(*File).Fd` in `Cmd.Start` (`TestGoVerifySandboxCancellationKillsTheWholeTree`).
+- Root cause: the per-call target descriptor was closed by `context.AfterFunc(ctx, ...)`. A cancellation during `Cmd.Start` closed the file while `os/exec` was reading its descriptor.
+- Before: target descriptor owned by the command, released by an asynchronous callback that nothing ordered against `Start`.
+- After: no command owns a descriptor. bwrap, limiter, probe and targets are opened once, held by the backend, and closed only by `Backend.Close`. `os/exec` duplicates `ExtraFiles` into the child and never closes them, so the parent's copies need no per-command release. Targets are cached per canonical path; a changed target gets a fresh descriptor and the old one is retired until `Close`.
+- Design choice: this replaces the proposed managed-command wrapper. A wrapper cannot intercept `Start/Wait/Run/Output` of `*exec.Cmd`, and with no per-command ownership there is nothing to release. `Backend.Wrap` keeps its signature, so Windows and Android are unaffected.
+- Descriptors are now blocking (`O_NONBLOCK` cleared before `os.NewFile`) so `Fd()` does not alter file mode or register with the poller.
+- Regression tests: `TestSandboxFDLifecycleChildKeepsInheritedFD` (child reads its inherited fd after the parent closed its copy), `...StartFailureLeavesBackendIntact`, `...CancelBeforeStart`, `...CancellationDuringStart` (barrier released, 60 iterations), `...CancellationAfterStart`, `...UnstartedCommandsOwnNothing`, `...CloseIsIdempotent`, `...RepeatedRunsDoNotLeak` (descriptor counts before/after over mixed success/failure/cancel), `TestSandboxWrapFDLifecycleRaceFree` (8 goroutines), `TestSandboxTargetDescriptorSurvivesCancellation`. All pass under `-race` on AMD64 and ARM64.
+- Kill-tree test `TestGoVerifySandboxCancellationKillsTheWholeTree` is unchanged and passes. The message "gone 0ms after cancellation returned" is its normal success output.
+- Limitation: `Backend.Close` must not run while commands are still being started; the registry never closes the backend while in use. A leaked target descriptor stays open until `Close` (one per distinct target path).
+
+## A. Review
+
+I read the full diff while writing and fixing it, and CI exercised the paths on real hardware. A separate human line-by-line review of `trust_linux.go`, `sandbox_linux.go`, `proofproto.go` and the probe has **not** been done by anyone other than the author. This is the main reason the verdict is not `PASS`.
+
+Test changes versus the baseline: `TestGoVerifyFailsClosedWhenBubblewrapDisappears` used an empty PATH to hide bwrap; PATH is no longer consulted, so it now sets `NABD_BWRAP_PATH` to a missing file (same assertions). It is complemented by `TestGoVerifyFailsClosedForMissingAndUntrustedBwrap` (missing and world-writable candidates; no fallback; project code never runs). No assertion was weakened; the PWD, nodev and ctime adjustments each came with positive controls or unit tests.
+
+## Trust classification
+
+| Install | Class | Notes |
+|---|---|---|
+| bwrap `/usr/bin/bwrap` root-owned, root-owned parents | TRUSTED_SYSTEM_INSTALL | required for bwrap |
+| Helpers root-owned throughout | TRUSTED_SYSTEM_INSTALL | `systemOwned` recorded per file |
+| Helpers owned by the agent's own user | ACCEPTED RISK | blocks the sandboxed child, the workspace and PATH; does not block another process running as the same user |
+| Helper inside a writable workspace, symlink, non-ELF, group/other-writable | rejected | `ErrUntrusted` |
+| Android/Termux, Windows | UNSUPPORTED_CONFIGURATION | `ErrUnavailable` |
+
+## TOCTOU assessment
+
+- bwrap executable: descriptor-bound (A-02), VERIFIED.
+- Limiter and target: bound with `--ro-bind-fd` on bubblewrap >= 0.10 (A-09). CI ran with 0.11.1 and the real proof and go_verify/MCP tests passed through descriptor binds. VERIFIED on that version.
+- bubblewrap < 0.10 (for example Ubuntu 24.04's 0.9.0): path binds are refused unless the limiter is in a fully root-owned install, where no non-root principal can swap it. This path was exercised only by a unit test (`TestSandboxOldBubblewrapRequiresSystemInstall`), not against a real old bwrap: NOT RUN.
+- Target of a path-bind fallback on old bwrap: still bound by path (the Go toolchain or MCP server is outside this phase's trust chain): ACCEPTED RISK.
+- A same-user attacker who can write the helpers' directory can replace helpers between sessions; within a session the cached descriptors and the replacement checks refuse a changed file. ACCEPTED RISK.
+- TOCTOU is not claimed eliminated for the whole chain, only for the descriptors listed as VERIFIED.
+
+## Behavioural proof and its limits
+
+Two runs (read-only, writable workspace). Required checks: six namespaces, `net.dial_blocked` (errno must be a stated cause, a timeout is rejected), `net.loopback_only`, `fs.etc_hidden`, `fs.sensitive_hidden`, `fs.canary_hidden` (only `ENOENT`), `fs.root_readonly`, `fs.nabd_readonly`, `fs.tmp_writable`, `fs.masked_file_hidden` (with sibling positive control and devnull identity), `fs.masked_dir_hidden`, `fs.workspace_sibling_readable`, `fs.workspace_readonly`/`fs.workspace_writable`, `rlimit.{as,nproc,core}`, `proc.fds_clean`, `env.exact`. The host also verifies host-side effects (canary and masked file unchanged, written file visible only in rw mode). The nonce prevents replay and mix-ups; it does not authenticate the probe binary, which is protected by the trust chain. `RLIMIT_AS` limits address space, not RSS. The proof does not cover seccomp.
 
 ## Residual risks
 
-1. **bwrap reopens bind sources by path.** `--ro-bind limiter /nabd/limiter` and the target are opened by bwrap itself. They are protected by the directory trust policy and a check just before launch, not by descriptors. `--ro-bind-fd` would close this but depends on a newer bubblewrap; not adopted.
-2. **The target program** (Go toolchain, MCP server) is outside this phase's trust chain.
-3. **Same-user attacker on the host** can alter the agent and its helpers (the helper policy accepts the euid as owner). Phase A defends against the sandboxed child, the workspace and PATH, not against the agent's own user.
-4. **Lexical symlinks** in the configured candidate or `NABD_BWRAP_PATH` are resolved once; trust rests on the final canonical path being verified with no-follow, not on the symlink chain.
-5. **`/proc` is required** in the host for descriptor execution.
-6. **AppArmor** profiles attached to `/usr/bin/bwrap` (Ubuntu 24.04+) should match the real path when executing via `/proc/self/fd/3`; this is unverified until CI runs.
-7. **Proof is point-in-time.** It shows behaviour of the proof run, not of later runs with different profiles. It does not prove seccomp.
-8. **TOCTOU is not claimed to be eliminated** across the whole chain: execution of bwrap is descriptor-bound (tested by `TestSandboxExecUsesVerifiedFileDescriptor`, pending a Linux run), helper binds are not (item 1).
-9. Android/Termux and Windows remain `ErrUnavailable`; no backend was added.
+1. Same-user compromise of a user-owned helper install (ACCEPTED RISK).
+2. bubblewrap < 0.10 path-bind fallback and its target (ACCEPTED RISK; fallback not run on a real old bwrap).
+3. Package upgrade of bwrap or a helper during a session disables execution until restart (by design).
+4. `/proc` must be mounted in the host.
+5. The proof is point-in-time and does not prove seccomp.
+6. No cryptographic signature of the install; trust rests on ownership and permissions.
+7. Backend-lifetime descriptors: `Close` must not race with command starts.
+8. setuid bwrap (some distributions) was not exercised; CI's bwrap is not setuid.
+
+## Not verified
+
+- Local Linux execution (WSL broken on the authoring machine); everything Linux is verified by CI only.
+- Local `go test -race` (no C toolchain locally); verified by CI.
+- A clean-module-cache `go mod verify` on the authoring machine: the first attempt stalled while downloading the 1.27.5 toolchain into an empty cache and was stopped; a retry with the installed toolchain was started and its result is NOT RUN here. `go mod verify` passed in CI on all three runners. The earlier local failure (`golang.org/x/text@v0.41.0` "dir has been modified") is a property of the author's module cache and was not reproduced in CI.
+- Line-by-line independent human review (see A).
