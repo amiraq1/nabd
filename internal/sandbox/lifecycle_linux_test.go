@@ -575,6 +575,7 @@ func TestSandboxTargetReplacementWhileCommandActive(t *testing.T) {
 		_ = c.Close()
 	}
 	before := openFDCount(t)
+	beforeFiles, _ := fileFDCount(t)
 	type running struct {
 		cmd  *Command
 		out  string
@@ -601,8 +602,11 @@ func TestSandboxTargetReplacementWhileCommandActive(t *testing.T) {
 		}
 		_ = outFile.Close() // the child has its own copy
 		active = append(active, running{cmd, outPath, want})
-		if during := openFDCount(t); during > before+4 {
-			t.Fatalf("descriptors accumulate with target replacement: before=%d during=%d (gen %d)", before, during, gen)
+		// While children run, os.Process holds one pidfd per child until
+		// Wait. Those are process handles, not backend descriptors, so they
+		// are excluded here and the full count is checked after Wait.
+		if during, kinds := fileFDCount(t); during > beforeFiles+4 {
+			t.Fatalf("descriptors accumulate with target replacement: before=%d during=%d (gen %d) %v", beforeFiles, during, gen, kinds)
 		}
 	}
 	for i, r := range active {
@@ -674,4 +678,26 @@ func TestSandboxDescriptorCountsReturnToBaseline(t *testing.T) {
 	if got := openFDCount(t); got > before {
 		t.Fatalf("descriptors did not return to baseline after backend Close: before=%d after=%d", before, got)
 	}
+}
+
+// fileFDCount counts open descriptors excluding pidfds, and returns the link
+// targets of the counted ones for diagnostics.
+func fileFDCount(t *testing.T) (int, []string) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("test setup: %v", err)
+	}
+	var kinds []string
+	for _, e := range entries {
+		link, err := os.Readlink("/proc/self/fd/" + e.Name())
+		if err != nil {
+			continue // the directory handle used for this listing
+		}
+		if link == "anon_inode:[pidfd]" {
+			continue
+		}
+		kinds = append(kinds, link)
+	}
+	return len(kinds), kinds
 }
