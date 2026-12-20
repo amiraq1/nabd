@@ -38,7 +38,9 @@ type Command struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	owned      []*os.File
-	started    bool
+	attempted  bool // Start was called; a second Start is refused
+	started    bool // a process was actually started
+	waitCalled bool // Wait was called; exec.Cmd.Wait supports one caller
 	closed     bool
 	releaseErr error
 }
@@ -67,7 +69,7 @@ func (c *Command) configurable() error {
 	if c.closed {
 		return ErrCommandClosed
 	}
-	if c.started {
+	if c.attempted {
 		return errCommandStarted
 	}
 	return nil
@@ -120,7 +122,7 @@ func (c *Command) Start() error {
 	if err := c.configurable(); err != nil {
 		return err
 	}
-	c.started = true
+	c.attempted = true
 	startErr := c.cmd.Start()
 	// os/exec returns from a successful Start only after the child has
 	// exec'd with its own copies of ExtraFiles; after a failed Start there is
@@ -129,6 +131,7 @@ func (c *Command) Start() error {
 	if startErr != nil {
 		return errors.Join(startErr, relErr)
 	}
+	c.started = true
 	c.releaseErr = relErr
 	return nil
 }
@@ -141,14 +144,28 @@ func (c *Command) ReleaseErr() error {
 	return c.releaseErr
 }
 
-// Wait waits for a started process to exit.
+// ErrNotStarted is returned by Wait when no process was started, including
+// after a failed Start.
+var ErrNotStarted = errors.New("sandbox command was not started")
+
+// ErrWaitCalled is returned by a second Wait. exec.Cmd.Wait supports exactly
+// one caller; a second, possibly concurrent, call would race on its state.
+var ErrWaitCalled = errors.New("sandbox command: Wait already called")
+
+// Wait waits for a started process to exit. It may be called once, and only
+// after a successful Start.
 func (c *Command) Wait() error {
 	c.mu.Lock()
-	started := c.started
-	c.mu.Unlock()
-	if !started {
-		return errors.New("sandbox command not started")
+	if !c.started {
+		c.mu.Unlock()
+		return ErrNotStarted
 	}
+	if c.waitCalled {
+		c.mu.Unlock()
+		return ErrWaitCalled
+	}
+	c.waitCalled = true
+	c.mu.Unlock()
 	return c.cmd.Wait()
 }
 

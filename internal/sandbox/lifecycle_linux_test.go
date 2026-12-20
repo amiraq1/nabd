@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -777,5 +778,73 @@ func TestCommandKillProcessGroupOnCancelIsAtomic(t *testing.T) {
 		if cfgErr == nil && !pgid {
 			t.Fatalf("iteration %d: configuration succeeded but Setpgid is missing", i)
 		}
+	}
+}
+
+// A14-R1 follow-up: a failed Start leaves no process, so Wait must refuse
+// instead of calling exec.Cmd.Wait on a command that never ran; a second
+// Start is refused too.
+func TestCommandWaitRejectsAfterFailedStart(t *testing.T) {
+	b, _ := lifecycleBackend(t, programOriginal)
+	b.mu.RLock()
+	cmd := b.fdCommandLocked(context.Background(), nil)
+	b.mu.RUnlock()
+	cmd.cmd.Dir = filepath.Join(t.TempDir(), "gone")
+	if err := cmd.Start(); err == nil {
+		t.Fatal("Start was expected to fail")
+	}
+	if err := cmd.Wait(); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("Wait after a failed Start = %v, want ErrNotStarted", err)
+	}
+	if err := cmd.Start(); err == nil {
+		t.Fatal("a second Start after a failed one must be refused")
+	}
+	// Never started at all.
+	b.mu.RLock()
+	fresh := b.fdCommandLocked(context.Background(), nil)
+	b.mu.RUnlock()
+	defer fresh.Close()
+	if err := fresh.Wait(); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("Wait before Start = %v, want ErrNotStarted", err)
+	}
+}
+
+// exec.Cmd.Wait supports one caller: concurrent or repeated Waits must get
+// ErrWaitCalled, exactly one Wait reaps the process.
+func TestCommandWaitIsSingleUse(t *testing.T) {
+	b, _ := lifecycleBackend(t, programIdentity)
+	b.mu.RLock()
+	cmd := b.fdCommandLocked(context.Background(), []string{"sleep"})
+	b.mu.RUnlock()
+	_ = cmd.SetStdout(io.Discard)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	results := make(chan error, n)
+	gate := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func() {
+			<-gate
+			results <- cmd.Wait()
+		}()
+	}
+	close(gate)
+	reaped, refused := 0, 0
+	for i := 0; i < n; i++ {
+		switch err := <-results; {
+		case err == nil:
+			reaped++
+		case errors.Is(err, ErrWaitCalled):
+			refused++
+		default:
+			t.Fatalf("unexpected Wait error: %v", err)
+		}
+	}
+	if reaped != 1 || refused != n-1 {
+		t.Fatalf("reaped=%d refused=%d, want exactly one successful Wait", reaped, refused)
+	}
+	if err := cmd.Wait(); !errors.Is(err, ErrWaitCalled) {
+		t.Fatalf("Wait after completion = %v, want ErrWaitCalled", err)
 	}
 }

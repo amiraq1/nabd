@@ -8,7 +8,7 @@ Go: `go.mod` requires 1.27.5; CI runs 1.27.5; the authoring machine runs 1.27.3 
 
 Conditions that remain open are listed under "Residual risks" and "Not verified". `PASS` is withheld because the line-by-line human review of the security files is not complete (see A. Review) and because two accepted risks remain.
 
-## Evidence (CI run 50645673875, commit 5e45456)
+## Evidence (first green run: CI run 50645673875, commit 5e45456; the current evidence is under A-14)
 
 | Check | Linux AMD64 | Linux ARM64 | Windows AMD64 |
 |---|---|---|---|
@@ -60,16 +60,16 @@ Other test and design problems found by CI and fixed: nodev `/dev/null` mount (m
 - Evidence: CI run 50644330794, `go test -race`, both architectures. `(*linuxBackend).wrap.func1` calling `os.(*File).Close` raced with `os.startProcess` -> `os.(*File).Fd` in `Cmd.Start` (`TestGoVerifySandboxCancellationKillsTheWholeTree`).
 - Root cause: the per-call target descriptor was closed by `context.AfterFunc(ctx, ...)`. A cancellation during `Cmd.Start` closed the file while `os/exec` was reading its descriptor.
 - Before: target descriptor owned by the command, released by an asynchronous callback that nothing ordered against `Start`.
-- After: no command owns a descriptor. bwrap, limiter, probe and targets are opened once, held by the backend, and closed only by `Backend.Close`. `os/exec` duplicates `ExtraFiles` into the child and never closes them, so the parent's copies need no per-command release. Targets are cached per canonical path; a changed target gets a fresh descriptor and the old one is retired until `Close`.
-- Design choice: this replaces the proposed managed-command wrapper. A wrapper cannot intercept `Start/Wait/Run/Output` of `*exec.Cmd`, and with no per-command ownership there is nothing to release. `Backend.Wrap` keeps its signature, so Windows and Android are unaffected.
+- After (A-11 interim, commit 5e45456): no command owned a descriptor; bwrap, limiter, probe and targets were held by the backend until `Backend.Close`, and replaced targets were retired until `Close`. **Superseded by A-14:** that design let `Backend.Close` invalidate a created command and let retired targets accumulate. The current model is described under A-14: each `Command` owns private duplicates plus its own target descriptor, and targets are not cached.
+- Design choice at the time: keep `Backend.Wrap` returning `*exec.Cmd`. **Superseded by A-14**, which changed `Wrap` to return `*sandbox.Command` because a raw `*exec.Cmd` gives the backend no way to know when a command is done with its descriptors.
 - Descriptors are now blocking (`O_NONBLOCK` cleared before `os.NewFile`) so `Fd()` does not alter file mode or register with the poller.
-- Regression tests: `TestSandboxFDLifecycleChildKeepsInheritedFD` (child reads its inherited fd after the parent closed its copy), `...StartFailureLeavesBackendIntact`, `...CancelBeforeStart`, `...CancellationDuringStart` (barrier released, 60 iterations), `...CancellationAfterStart`, `...UnstartedCommandsOwnNothing`, `...CloseIsIdempotent`, `...RepeatedRunsDoNotLeak` (descriptor counts before/after over mixed success/failure/cancel), `TestSandboxWrapFDLifecycleRaceFree` (8 goroutines), `TestSandboxTargetDescriptorSurvivesCancellation`. All pass under `-race` on AMD64 and ARM64.
+- Regression tests: `TestSandboxFDLifecycleChildKeepsInheritedFD` (child reads its inherited fd after the parent copy was released), `...StartFailureLeavesBackendIntact`, `...CancelBeforeStart`, `...CancellationDuringStart` (barrier released, 60 iterations), `...CancellationAfterStart`, `...AbandonedCommandsReleasedByClose` (replaced `...UnstartedCommandsOwnNothing` when ownership moved to the Command), `...CloseIsIdempotent`, `...RepeatedRunsDoNotLeak`, `TestSandboxWrapFDLifecycleRaceFree`, `TestSandboxTargetDescriptorSurvivesCancellation`.
 - Kill-tree test `TestGoVerifySandboxCancellationKillsTheWholeTree` is unchanged and passes. The message "gone 0ms after cancellation returned" is its normal success output.
 - Limitation: `Backend.Close` must not run while commands are still being started; the registry never closes the backend while in use. A leaked target descriptor stays open until `Close` (one per distinct target path).
-
+- The interim limitation ("`Backend.Close` must not run while commands are being started"; "one leaked target descriptor per path until `Close`") was removed by A-14.
 ## A-14 — Backend Shutdown and Descriptor Lifecycle
 
-Status: **VERIFIED** for the tests listed, CI run 50656227869 on commit e8d262f: Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. That includes `go test`, `go test -race -short` (no DATA RACE in either Linux log), the named Phase A gate (41 tests, no skip), real-bwrap isolation with `TestRegistryCloseDoesNotBreakInflightSandboxCommand`, the MCP lifecycle gate, the registry regression checks, the baseline fake-bwrap regression (both log lines present), staticcheck, govulncheck and `go mod verify`. The first run of this design (50649709911, commit 0e9da6e) failed `TestSandboxTargetReplacementWhileCommandActive`: 5 live children added 5 descriptors. These are the pidfds `os.Process` holds until `Wait`, not backend descriptors, so the during-run bound now excludes `anon_inode:[pidfd]`. The after-`Wait` check still compares the full descriptor count with the baseline, and it passed.
+Status: **VERIFIED**. CI history for this section: run 50656227869 (#195) on commit e8d262f for the A-14 design; run 50662590743 (#197) on 5c54b25 for A14-R1..R3; run 50658098003 (#196) and the run on 974ca13 (#198) for the documentation commits; the final A14-R1b/R3b evidence is listed in the follow-up table. For e8d262f: Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. That includes `go test`, `go test -race -short` (no DATA RACE in either Linux log), the named Phase A gate (41 tests, no skip), real-bwrap isolation with `TestRegistryCloseDoesNotBreakInflightSandboxCommand`, the MCP lifecycle gate, the registry regression checks, the baseline fake-bwrap regression (both log lines present), staticcheck, govulncheck and `go mod verify`. The first run of this design (50649709911, commit 0e9da6e) failed `TestSandboxTargetReplacementWhileCommandActive`: 5 live children added 5 descriptors. These are the pidfds `os.Process` holds until `Wait`, not backend descriptors, so the during-run bound now excludes `anon_inode:[pidfd]`. The after-`Wait` check still compares the full descriptor count with the baseline, and it passed.
 
 ### Problems found in the A-11 design (commit 5e45456)
 
@@ -94,6 +94,13 @@ These were raised by the reviewer of A-14, not by the author.
 The reviewer also noted that `TestRegistryCloseDoesNotBreakInflightSandboxCommand` only covers a command created before `Close`. I added `TestRegistryDisableExecutionConcurrentWithGoVerify`, which runs the real sandboxed `go_verify` concurrently with disabling execution, released by a barrier, under `-race` in CI. Every outcome is either a completed sandboxed run or a closed-gate error. The sandbox part of shutdown is now the separate `closeExecution`. The rest of `Registry.Close` (workspace root, browser sessions) is **not** designed to run concurrently with tool execution. That is a pre-existing limitation outside Phase A: ACCEPTED RISK.
 
 Evidence: CI run 50662590743 on `5c54b25`. Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. All six new or critical tests report PASS on both Linux architectures, with no `DATA RACE` and no `--- FAIL`.
+
+### Second review follow-ups (A14-R1b, A14-R3b)
+
+| ID | Problem | Fix | Test | Status |
+|---|---|---|---|---|
+| A14-R1b | `Command.Start` set `started` before knowing the result, so after a failed start `Wait` called `exec.Cmd.Wait` on a command that never ran. `Wait` could also be called twice or concurrently, although `exec.Cmd.Wait` supports one caller. | `attempted` (Start was called; a second Start is refused) is separate from `started` (a process exists). `Wait` returns `ErrNotStarted` unless a process started, and `ErrWaitCalled` on every call after the first. | `TestCommandWaitRejectsAfterFailedStart`, `TestCommandWaitIsSingleUse` (8 concurrent Waits: exactly one reaps the process) | see evidence below |
+| A14-R3b | `TestBackendCloseDuringProveFailsClosed` closed the backend after the first probe, so the second mode failed to start and the test passed even without the final `Available` check. | The hook closes the backend only after the second (last) probe. Both modes complete, and the test requires the specific "closed during the proof" error, which only the final check produces. | `TestBackendCloseDuringProveFailsClosed` | see evidence below |
 
 ### Ownership model
 

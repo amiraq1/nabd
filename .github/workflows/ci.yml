@@ -208,6 +208,8 @@ jobs:
             TestBackendCloseDuringProveFailsClosed \
             TestCommandStartSucceedsDespiteReleaseFailure \
             TestCommandKillProcessGroupOnCancelIsAtomic \
+            TestCommandWaitRejectsAfterFailedStart \
+            TestCommandWaitIsSingleUse \
             TestSandboxTargetReplacementWhileCommandActive \
             TestSandboxDescriptorCountsReturnToBaseline \
             TestSandboxFDLifecycleCloseIsIdempotent \
