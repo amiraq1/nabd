@@ -81,6 +81,20 @@ Status: **VERIFIED** for the tests listed, CI run 50656227869 on commit e8d262f:
 | A-14d | Medium | `Registry.EnableExecution` | A second call overwrote `r.sandbox` without closing the previous backend. A failed re-proof left the old, previously proven backend enabled (stale proof). | Replacement closes the previous backend; a failed re-proof clears and closes it. | `TestRegistryEnableExecutionDoesNotLeakPreviousBackend` |
 | A-14e | Medium | `Registry` field `sandbox` | Read and written by different goroutines without synchronization; `EnableExecution` racing `Close` could install a backend into a closed registry. | `execMu` guards `sandbox` and `execClosed`; the slow proof runs unlocked; a backend produced after `Close` is closed instead of installed. | `TestRegistryEnableExecutionConcurrentWithClose` |
 
+### Review follow-ups A14-R1 to A14-R3 (commit 5c54b25)
+
+These were raised by the reviewer of A-14, not by the author.
+
+| ID | Severity | Location | Problem | Fix | Test | Status |
+|---|---|---|---|---|---|---|
+| A14-R1 | Medium | `Command.Start` | `errors.Join(startErr, releaseErr)` could return an error after the process had started. A caller such as `startMCPProcessWithCmd` would then skip `Wait` and its watcher, leaving an unreaped, unsupervised child. | Contract: `Start` returns an error if and only if no process started. A release failure after a successful start is kept in `ReleaseErr()` (diagnostic only; on Linux `close(2)` frees the descriptor even when it reports an error). | `TestCommandStartSucceedsDespiteReleaseFailure` (injected close failure: Start returns nil, Wait succeeds, ReleaseErr carries the error; a failed start still joins both errors) | VERIFIED |
+| A14-R2 | Low | `KillProcessGroupOnCancel` | Two separate critical sections: a concurrent `Start` could run between them, leaving `Setpgid` applied without the group-kill `Cancel` while the call reported failure. | One critical section checks state, sets `Setpgid` and installs `Cancel`. | `TestCommandKillProcessGroupOnCancelIsAtomic` (200 barrier-released races: an error never leaves a partial configuration) | VERIFIED |
+| A14-R3 | Medium | `linuxBackend.Prove` | `Available()` was checked only at the start. The probe's Command keeps its own descriptors, so a `Close` during the proof could still end with `Prove` returning nil for a closed backend. The earlier `TestBackendCloseConcurrentWithProve` used a fake bwrap that always fails, so it could not detect this. | `Prove` succeeds only if the backend is still open after the last probe run; otherwise `ErrUnavailable`. | `TestBackendCloseDuringProveFailsClosed`: real bwrap, with a deterministic hook that closes the backend after the probe succeeded and before the result is accepted. `TestLinuxSandboxProof` is the positive control. | VERIFIED |
+
+The reviewer also noted that `TestRegistryCloseDoesNotBreakInflightSandboxCommand` only covers a command created before `Close`. I added `TestRegistryDisableExecutionConcurrentWithGoVerify`, which runs the real sandboxed `go_verify` concurrently with disabling execution, released by a barrier, under `-race` in CI. Every outcome is either a completed sandboxed run or a closed-gate error. The sandbox part of shutdown is now the separate `closeExecution`. The rest of `Registry.Close` (workspace root, browser sessions) is **not** designed to run concurrently with tool execution. That is a pre-existing limitation outside Phase A: ACCEPTED RISK.
+
+Evidence: CI run 50662590743 on `5c54b25`. Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. All six new or critical tests report PASS on both Linux architectures, with no `DATA RACE` and no `--- FAIL`.
+
 ### Ownership model
 
 | Descriptor | Owner | Acquired | Released |
