@@ -200,7 +200,7 @@ func TestSandboxExplicitBwrapPathGetsNoExtraTrust(t *testing.T) {
 	if b.Available() {
 		t.Fatalf("security failure: NABD_BWRAP_PATH bypassed the trust policy (%s)", b.exe.path)
 	}
-	if !strings.Contains(b.UnavailableReason(), "writable") {
+	if !strings.Contains(b.UnavailableReason(), "untrusted executable") {
 		t.Fatalf("rejection reason is not explicit: %q", b.UnavailableReason())
 	}
 	// No silent fallback to the default locations.

@@ -245,6 +245,19 @@ func TestSandboxFailsClosedWhenProofIsIncomplete(t *testing.T) {
 		rep.MaskedFileSize = nil
 		wantRejected(t, exp, encodeReport(t, rep), "masked")
 	})
+	t.Run("masked file unopenable is hidden", func(t *testing.T) {
+		rep := goodReport(exp)
+		n := int64(-1)
+		rep.MaskedFileSize = &n
+		rep.MaskedFileErrno = "EACCES"
+		if err := proofproto.Verify(exp, encodeReport(t, rep)); err != nil {
+			t.Fatalf("a nodev /dev/null mask refused with EACCES must be accepted: %v", err)
+		}
+		rep.MaskedFileErrno = "EIO"
+		wantRejected(t, exp, encodeReport(t, rep), "masked")
+		rep.MaskedFileErrno = ""
+		wantRejected(t, exp, encodeReport(t, rep), "masked")
+	})
 	t.Run("masked file not empty", func(t *testing.T) {
 		rep := goodReport(exp)
 		n := int64(12)

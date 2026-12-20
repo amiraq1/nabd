@@ -189,7 +189,6 @@ func TestLinuxSandboxLocksIntermediateParentsReadOnly(t *testing.T) {
 import (
 	"fmt"
 	"os"
-	"syscall"
 )
 
 func main() {

@@ -154,10 +154,12 @@ func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string, extra ..
 	if b.exe == nil || b.closed {
 		return nil, b.unavailableLocked()
 	}
-	if err := b.exe.stillSame(); err != nil {
+	// Path replacement is reported first: replacing a file by rename also
+	// changes the old inode's ctime, which would otherwise mask the cause.
+	if err := b.exe.pathStillBound(); err != nil {
 		return nil, err
 	}
-	if err := b.exe.pathStillBound(); err != nil {
+	if err := b.exe.stillSame(); err != nil {
 		return nil, err
 	}
 	return b.fdCommandLocked(ctx, args, extra...), nil
@@ -214,10 +216,10 @@ func (b *linuxBackend) helperFile(name, override, guardDir string) (*trustedFile
 		return nil, b.unavailableLocked()
 	}
 	if tf, ok := b.helpers[canon]; ok {
-		if err := tf.stillSame(); err != nil {
+		if err := tf.pathStillBound(); err != nil {
 			return nil, err
 		}
-		if err := tf.pathStillBound(); err != nil {
+		if err := tf.stillSame(); err != nil {
 			return nil, err
 		}
 		return tf, nil

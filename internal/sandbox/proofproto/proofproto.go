@@ -79,6 +79,7 @@ type Report struct {
 	Interfaces       []Iface           `json:"interfaces"`
 	CanaryErrno      string            `json:"canary_errno"`
 	MaskedFileSize   *int64            `json:"masked_file_size"`
+	MaskedFileErrno  string            `json:"masked_file_errno"`
 	MaskedDirEntries *int              `json:"masked_dir_entries"`
 	Checks           []Check           `json:"checks"`
 }
@@ -231,8 +232,16 @@ func Verify(exp Expectation, raw []byte) error {
 	}
 
 	// Masks.
-	if rep.MaskedFileSize == nil || *rep.MaskedFileSize != 0 {
-		return fmt.Errorf("masked workspace file is not empty inside the sandbox")
+	// A bind of /dev/null is mounted nodev, so opening it may be refused
+	// (EACCES). Either way the host file content must be unreachable: it reads
+	// as empty, or it cannot be opened at all.
+	switch {
+	case rep.MaskedFileSize == nil:
+		return fmt.Errorf("proof does not report the masked workspace file")
+	case *rep.MaskedFileSize == 0:
+	case *rep.MaskedFileSize == -1 && (rep.MaskedFileErrno == "EACCES" || rep.MaskedFileErrno == "EPERM"):
+	default:
+		return fmt.Errorf("masked workspace file is readable inside the sandbox (length %d, errno %q)", *rep.MaskedFileSize, rep.MaskedFileErrno)
 	}
 	if rep.MaskedDirEntries == nil || *rep.MaskedDirEntries != 0 {
 		return fmt.Errorf("masked workspace directory is not empty inside the sandbox")

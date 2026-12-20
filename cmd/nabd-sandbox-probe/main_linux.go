@@ -264,13 +264,17 @@ func checkFilesystem(c *collector, rep *proofproto.Report, exp proofproto.Expect
 	// Masks: the host placed a non-empty secret file and a non-empty directory
 	// there; inside the sandbox they must read as empty.
 	size := int64(-1)
-	if f, err := os.Open(filepath.Join("/workspace", exp.MaskedFile)); err == nil {
+	f, openErr := os.Open(filepath.Join("/workspace", exp.MaskedFile))
+	if openErr == nil {
 		data, _ := io.ReadAll(io.LimitReader(f, 1<<20))
 		_ = f.Close()
 		size = int64(len(data))
+	} else {
+		rep.MaskedFileErrno = errnoName(openErr)
 	}
 	rep.MaskedFileSize = &size
-	c.add("fs.masked_file_hidden", size == 0, "masked file length %d", size)
+	hidden := size == 0 || (size == -1 && (rep.MaskedFileErrno == "EACCES" || rep.MaskedFileErrno == "EPERM"))
+	c.add("fs.masked_file_hidden", hidden, "masked file length %d, open errno %q", size, rep.MaskedFileErrno)
 
 	n := -1
 	if entries, err := os.ReadDir(filepath.Join("/workspace", exp.MaskedDir)); err == nil {
