@@ -35,6 +35,8 @@ On Phase A the run reports `available=true prove_err=<nil>` because the runner h
 
 ## Findings
 
+A-14 (backend shutdown and descriptor lifecycle) has its own section below.
+
 | ID | Severity | Status | Summary |
 |---|---|---|---|
 | A-01 | High | VERIFIED | `exec.LookPath("bwrap")`: PATH-planted fake becomes the backend. Fixed: fixed candidates, root-owner policy, no fallback. Proven by the baseline/Phase A regression. |
@@ -64,6 +66,63 @@ Other test and design problems found by CI and fixed: nodev `/dev/null` mount (m
 - Regression tests: `TestSandboxFDLifecycleChildKeepsInheritedFD` (child reads its inherited fd after the parent closed its copy), `...StartFailureLeavesBackendIntact`, `...CancelBeforeStart`, `...CancellationDuringStart` (barrier released, 60 iterations), `...CancellationAfterStart`, `...UnstartedCommandsOwnNothing`, `...CloseIsIdempotent`, `...RepeatedRunsDoNotLeak` (descriptor counts before/after over mixed success/failure/cancel), `TestSandboxWrapFDLifecycleRaceFree` (8 goroutines), `TestSandboxTargetDescriptorSurvivesCancellation`. All pass under `-race` on AMD64 and ARM64.
 - Kill-tree test `TestGoVerifySandboxCancellationKillsTheWholeTree` is unchanged and passes. The message "gone 0ms after cancellation returned" is its normal success output.
 - Limitation: `Backend.Close` must not run while commands are still being started; the registry never closes the backend while in use. A leaked target descriptor stays open until `Close` (one per distinct target path).
+
+## A-14 — Backend Shutdown and Descriptor Lifecycle
+
+Status: **VERIFIED** for the tests listed, CI run 50656227869 on commit e8d262f: Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. That includes `go test`, `go test -race -short` (no DATA RACE in either Linux log), the named Phase A gate (41 tests, no skip), real-bwrap isolation with `TestRegistryCloseDoesNotBreakInflightSandboxCommand`, the MCP lifecycle gate, the registry regression checks, the baseline fake-bwrap regression (both log lines present), staticcheck, govulncheck and `go mod verify`. The first run of this design (50649709911, commit 0e9da6e) failed `TestSandboxTargetReplacementWhileCommandActive`: 5 live children added 5 descriptors. These are the pidfds `os.Process` holds until `Wait`, not backend descriptors, so the during-run bound now excludes `anon_inode:[pidfd]`. The after-`Wait` check still compares the full descriptor count with the baseline, and it passed.
+
+### Problems found in the A-11 design (commit 5e45456)
+
+| ID | Severity | Location | Root cause | Remediation | Tests |
+|---|---|---|---|---|---|
+| A-14a | High | `linuxBackend.Close` / `Wrap` returning `*exec.Cmd` | `Wrap` returned a raw `*exec.Cmd` whose `ExtraFiles` were the backend's own `*os.File`s. A `Close` between `Wrap` and `Start` (or during `Start`) closed descriptors the command was about to read: use-after-close, a data race, and possibly a reused descriptor number pointing at an unrelated file. A raw `*exec.Cmd` gives the backend no hook to know when the command is done with them. | `Wrap` returns `*sandbox.Command`, which owns private `F_DUPFD_CLOEXEC` duplicates of every descriptor its child inherits and hides the `*exec.Cmd`. | `TestBackendCloseDoesNotInvalidateUnstartedCommand`, `...ConcurrentWithStart`, `...ConcurrentWithWrap`, `...WhileCommandRuns` |
+| A-14b | Medium | `linuxBackend.targetFile`, `retired` | Every replacement of a target path moved the old descriptor to `retired`, kept until backend `Close`: unbounded growth for a long-lived backend whose targets change (each `go` upgrade, each rebuilt MCP server). | Targets are not cached. Each `Command` opens and owns its target descriptor. `targets` and `retired` were removed. | `TestSandboxTargetReplacementWhileCommandActive` |
+| A-14c | Medium | `Registry.Close` | Did not release `r.sandbox`: the verified bwrap and helper descriptors leaked for the life of the process. | `Close` marks the registry closed and releases the backend once. | `TestRegistryCloseReleasesSandboxBackend` |
+| A-14d | Medium | `Registry.EnableExecution` | A second call overwrote `r.sandbox` without closing the previous backend. A failed re-proof left the old, previously proven backend enabled (stale proof). | Replacement closes the previous backend; a failed re-proof clears and closes it. | `TestRegistryEnableExecutionDoesNotLeakPreviousBackend` |
+| A-14e | Medium | `Registry` field `sandbox` | Read and written by different goroutines without synchronization; `EnableExecution` racing `Close` could install a backend into a closed registry. | `execMu` guards `sandbox` and `execClosed`; the slow proof runs unlocked; a backend produced after `Close` is closed instead of installed. | `TestRegistryEnableExecutionConcurrentWithClose` |
+
+### Ownership model
+
+| Descriptor | Owner | Acquired | Released |
+|---|---|---|---|
+| Verified bwrap | backend | `newLinuxBackend` (`openTrusted`) | `Backend.Close` |
+| Limiter, probe | backend (cache per canonical path) | first `helperFile` | `Backend.Close` |
+| Duplicate of bwrap / helpers | `Command` | `newBwrapCommandLocked`, under `b.mu` read lock after the closed check | when `Start` returns (success or failure), or `Command.Close` |
+| Target | `Command` | `openTarget` per `Wrap` | same as above; closed by `bwrapCommand` itself if building the command fails |
+
+Duplicates share the open file description, so the verified object identity (same inode, same open) is preserved.
+
+### State transitions
+
+- Backend: `open → closed` (one way). `Close` holds `b.mu` exclusively; every read of a backend `*os.File` holds `b.mu` and checks `closed` first. After `Close`, `Wrap` and `Prove` return `ErrUnavailable`.
+- Command: `created → started` (owned descriptors released when `Start` returns) or `created → closed` (released by `Close`). A second `Start`, or `Start` after `Close`, is an error. Context cancellation never closes a descriptor.
+- Registry: `open → closed`. `sandbox` changes only under `execMu`: `nil → B1 → B2 → nil`, each replaced or dropped backend closed exactly once by whoever removed it.
+
+### Concurrency guarantees
+
+| Pair | Behaviour |
+|---|---|
+| Wrap vs Close | Either `Wrap` duplicates first and its `Command` runs normally, or `Close` wins and `Wrap` returns `ErrUnavailable`. |
+| Start vs Close | The `Command` uses only its own duplicates; backend `Close` cannot affect it. |
+| Wait/Run vs Close | The child and its `Wait` are unaffected. |
+| Prove vs Close | `Prove` fails (closed backend, or no valid proof); it never succeeds on a closed backend. |
+| Close vs Close | Idempotent. |
+| EnableExecution vs Close | After `Close`, no backend is installed; one produced concurrently is closed. |
+| Repeated EnableExecution | The previous backend is closed when replaced; a failed proof disables execution. |
+| Registry.Close vs in-flight tool | No waiting: an in-flight command keeps its duplicates (`TestRegistryCloseDoesNotBreakInflightSandboxCommand`, real bwrap); a call that has not yet wrapped fails closed. |
+
+Lock order: `Registry.execMu` is never held while calling into the backend except `Close` after release of the field (it is released before `Close` runs). `b.mu` is never held while calling `Command` methods. `Command.mu` is held across `cmd.Start` only.
+
+### API change
+
+`Backend.Wrap` now returns `*sandbox.Command` instead of `*exec.Cmd`, and `Backend` gained `Close() error`. The `*exec.Cmd` is not reachable from outside the package, so lifecycle tracking cannot be bypassed. Callers configure the command through `SetStdin/SetStdout/SetStderr/SetProcessGroup/KillProcessGroupOnCancel` before `Start`, and must `Close` a command they do not start. Updated callers: `Registry.goVerifyCommand` / `runGoVerify` (go_verify), `callExternalMCPServer` → `startMCPProcessWithCmd` (mcp_call; releases the command on every non-start path). Windows and Android keep the unavailable backend, which now also implements `Close`; the process-group methods return `ErrUnavailable` there, where no `Command` is ever created.
+
+### Limitations and assumptions
+
+- A caller that neither starts nor closes a `Command` keeps its descriptors until the garbage collector finalizes them. This is a documented contract, not a correctness mechanism; all production callers close on every path.
+- Each running child holds one pidfd in the parent until `Wait`; that belongs to `os/exec`, not to the backend.
+- The guarantee that the parent copies can be closed when `Start` returns rests on `os/exec` behaviour (a successful `Start` returns after the child has exec'd). It is exercised by `TestSandboxFDLifecycleChildKeepsInheritedFD` but is an assumption about the Go standard library, documented here.
+- The author wrote the tests. This section is not an independent review.
 
 ## A. Review
 
