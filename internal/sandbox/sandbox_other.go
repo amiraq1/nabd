@@ -2,10 +2,7 @@
 
 package sandbox
 
-import (
-	"context"
-	"os/exec"
-)
+import "context"
 
 func current() Backend { return unavailableBackend{} }
 
@@ -16,6 +13,7 @@ type unavailableBackend struct{}
 func (unavailableBackend) Name() string                { return "unavailable" }
 func (unavailableBackend) Available() bool             { return false }
 func (unavailableBackend) Prove(context.Context) error { return ErrUnavailable }
-func (unavailableBackend) Wrap(context.Context, Profile, string, ...string) (*exec.Cmd, error) {
+func (unavailableBackend) Close() error                { return nil }
+func (unavailableBackend) Wrap(context.Context, Profile, string, ...string) (*Command, error) {
 	return nil, ErrUnavailable
 }

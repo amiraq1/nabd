@@ -43,9 +43,33 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	// Close every inherited descriptor above stderr before the target starts.
+	// bubblewrap itself is executed from an open descriptor that its children
+	// inherit; the sandboxed program must never see it, or any other leftover.
+	if err := closeInheritedFDs(); err != nil {
+		fmt.Fprintf(os.Stderr, "nabd-limit: close inherited descriptors: %v\n", err)
+		os.Exit(2)
+	}
 	target := os.Args[3]
 	if err := unix.Exec(target, os.Args[3:], os.Environ()); err != nil {
 		fmt.Fprintf(os.Stderr, "nabd-limit: exec: %v\n", err)
 		os.Exit(2)
 	}
+}
+
+// closeInheritedFDs closes descriptors 3 and above. close_range(2) is
+// preferred; the fallback closes up to the hard descriptor limit.
+func closeInheritedFDs() error {
+	if err := unix.CloseRange(3, ^uint(0), 0); err == nil {
+		return nil
+	}
+	var rl unix.Rlimit
+	max := uint64(65536)
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err == nil && rl.Cur < max {
+		max = rl.Cur
+	}
+	for fd := 3; uint64(fd) < max; fd++ {
+		_ = unix.Close(fd)
+	}
+	return nil
 }

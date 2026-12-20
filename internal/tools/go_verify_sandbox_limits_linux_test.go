@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -418,7 +419,11 @@ func TestGoVerifyFailsClosedWhenBubblewrapDisappears(t *testing.T) {
 	prepareProbeModule(t, workspace)
 	writeProbePackage(t, workspace, "fsprobe", "fs_test.go", probeFS)
 
+	// Bubblewrap is no longer discovered through PATH. Losing it is simulated
+	// by an explicit selection of a path that does not exist; there must be no
+	// fallback to the default locations or to PATH.
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("NABD_BWRAP_PATH", filepath.Join(t.TempDir(), "bwrap-gone"))
 	if err := r.EnableExecution(context.Background()); err == nil {
 		t.Fatal("EnableExecution succeeded without bubblewrap on PATH")
 	}
@@ -435,5 +440,66 @@ func TestGoVerifyFailsClosedWhenBubblewrapDisappears(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "fsprobe", "fs-report.txt")); err == nil {
 		t.Fatal("project code ran without a sandbox")
+	}
+}
+
+// TestGoVerifyFailsClosedForMissingAndUntrustedBwrap covers both ways the
+// administrative selection can go wrong: the file is absent, or it exists but
+// fails the trust policy. In neither case may EnableExecution succeed, may a
+// different bwrap be used, or may go_verify run project code.
+func TestGoVerifyFailsClosedForMissingAndUntrustedBwrap(t *testing.T) {
+	realBwrap := ""
+	for _, c := range []string{"/usr/bin/bwrap", "/bin/bwrap"} {
+		if resolved, err := filepath.EvalSymlinks(c); err == nil {
+			realBwrap = resolved
+			break
+		}
+	}
+	if realBwrap == "" {
+		t.Skip("no system bubblewrap to copy for the untrusted case")
+	}
+	data, err := os.ReadFile(realBwrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrusted := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(untrusted, data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(untrusted, 0o777); err != nil { // world-writable: never trusted
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "bwrap-gone"),
+		"untrusted": untrusted,
+	}
+	for name, path := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, workspace := sandboxGoVerifyPrepare(t)
+			prepareProbeModule(t, workspace)
+			writeProbePackage(t, workspace, "fsprobe", "fs_test.go", probeFS)
+			t.Setenv("NABD_BWRAP_PATH", path)
+
+			err := r.EnableExecution(context.Background())
+			if err == nil {
+				t.Fatal("security failure: EnableExecution succeeded with an unusable bwrap selection")
+			}
+			if !errors.Is(err, sandbox.ErrUnavailable) {
+				t.Fatalf("error = %v, want sandbox.ErrUnavailable", err)
+			}
+			args := json.RawMessage(`{"pkg":"./fsprobe"}`)
+			approval, aerr := r.Approve("go_verify", args)
+			if aerr != nil {
+				t.Fatalf("approve: %v", aerr)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if out := r.RunApproved(ctx, "go_verify", args, approval); !strings.Contains(out, "Error") {
+				t.Errorf("go_verify did not fail closed: %s", out)
+			}
+			if _, err := os.Stat(filepath.Join(workspace, "fsprobe", "fs-report.txt")); err == nil {
+				t.Fatal("security failure: project code ran without a trusted sandbox")
+			}
+		})
 	}
 }

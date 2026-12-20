@@ -116,7 +116,7 @@ func callGuardedMCPForTest(ctx context.Context, dir, command, tool string, args 
 	cmd := exec.Command(guard, command)
 	cmd.Dir = dir
 	cmd.Env = mcpTestEnvironment()
-	process, stdin, stdout, err := startMCPProcessWithCmd(callCtx, cmd)
+	process, stdin, stdout, err := startMCPProcessWithCmd(callCtx, execProc{cmd})
 	if err != nil {
 		return "", err
 	}
@@ -436,7 +436,7 @@ func TestF24CleanupNeverSignalsAfterReap(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() })
-	p := &mcpProcess{cmd: cmd, reaped: true}
+	p := &mcpProcess{cmd: execProc{cmd}, reaped: true}
 	p.terminate()
 	time.Sleep(60 * time.Millisecond)
 	if !f24Live(cmd.Process.Pid) {
