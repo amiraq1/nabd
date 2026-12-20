@@ -808,4 +808,3 @@ func TestSandboxTargetDescriptorSurvivesCancellation(t *testing.T) {
 		t.Fatalf("target descriptors accumulate per call: before=%d after=%d", before, got)
 	}
 }
-
