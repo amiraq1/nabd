@@ -33,6 +33,40 @@ Fake-bwrap regression output (same black-box test file, both architectures):
 
 On Phase A the run reports `available=true prove_err=<nil>` because the runner has a genuine root-owned bwrap that passes the full proof; the assertion is that the planted fake never ran.
 
+## CI history
+
+Each run below was checked on GitHub (`gh run view`). All three jobs (Linux AMD64, Linux ARM64, Windows AMD64) concluded `success` in every run listed except #189, which is kept as the race evidence.
+
+| Run | ID | Commit | Purpose |
+|---|---|---|---|
+| #189 | 50644330794 | 0ce37d6 | Failed: `go test -race` reported the A-11 descriptor race on both Linux jobs |
+| #192 | 50645673875 | 5e45456 | A-08..A-13 and the interim A-11 fix |
+| #195 | 50656227869 | e8d262f | A-14 lifecycle design (code) |
+| #196 | 50658098003 | 23b9912 | Documentation only |
+| #197 | 50662590743 | 5c54b25 | A14-R1, R2, R3 (code) |
+| #198 | 50664264487 | 974ca13 | Documentation only |
+| #199 | 50666488993 | 13938ac | A14-R1b, R3b (code); latest code verification |
+| #200 | 50668219305 | e1e0d95 | Documentation only: re-ran the full pipeline on unchanged code. It is not a new code test or a new fix. |
+
+Step-level results for #199 (latest code commit), from the job step conclusions:
+
+| Step | Linux AMD64 | Linux ARM64 | Windows AMD64 |
+|---|---|---|---|
+| go test | success | success | success |
+| go race test (short) | success | success | not part of that job |
+| go mod verify | success | success | success |
+| staticcheck | success | success | not part of that job |
+| govulncheck (all targets, text gate + JSON) | success | success | not part of that job |
+| prove isolation (fails on skip) | success | success | not applicable |
+| prove trusted bwrap chain and behavioural attestation (fails on skip) | success | success | not applicable |
+| regression, planted fake bwrap (baseline vulnerable, Phase A secure) | success | success | not applicable |
+| prove MCP process lifecycle (fails on skip) | success | success | not applicable |
+| security regression tests (fails on skip) | success | success | not applicable |
+
+The #199 Linux logs on both architectures report `--- PASS` for `TestCommandWaitRejectsAfterFailedStart`, `TestCommandWaitIsSingleUse`, `TestBackendCloseDuringProveFailsClosed`, `TestCommandStartSucceedsDespiteReleaseFailure`, `TestCommandKillProcessGroupOnCancelIsAtomic`, `TestRegistryDisableExecutionConcurrentWithGoVerify` and `TestLinuxSandboxProof`. Each log contains `BASELINE: VULNERABLE BEHAVIOUR DETECTED` and `PHASE_A: FAKE BWRAP REJECTED`, with no `WARNING: DATA RACE` and no `--- FAIL`. Run #200 shows the same step conclusions on e1e0d95.
+
+Independent review: none has taken place. The only PR comment is an automated bot reporting that it could not run (out of credits). That is not a review.
+
 ## Findings
 
 A-14 (backend shutdown and descriptor lifecycle) has its own section below.
@@ -69,7 +103,7 @@ Other test and design problems found by CI and fixed: nodev `/dev/null` mount (m
 - The interim limitation ("`Backend.Close` must not run while commands are being started"; "one leaked target descriptor per path until `Close`") was removed by A-14.
 ## A-14 — Backend Shutdown and Descriptor Lifecycle
 
-Status: **VERIFIED**. CI history for this section: run 50656227869 (#195) on commit e8d262f for the A-14 design; run 50662590743 (#197) on 5c54b25 for A14-R1..R3; run 50658098003 (#196) and the run on 974ca13 (#198) for the documentation commits; the final A14-R1b/R3b evidence is listed in the follow-up table. For e8d262f: Linux AMD64, Linux ARM64 and Windows AMD64 all succeeded. That includes `go test`, `go test -race -short` (no DATA RACE in either Linux log), the named Phase A gate (41 tests, no skip), real-bwrap isolation with `TestRegistryCloseDoesNotBreakInflightSandboxCommand`, the MCP lifecycle gate, the registry regression checks, the baseline fake-bwrap regression (both log lines present), staticcheck, govulncheck and `go mod verify`. The first run of this design (50649709911, commit 0e9da6e) failed `TestSandboxTargetReplacementWhileCommandActive`: 5 live children added 5 descriptors. These are the pidfds `os.Process` holds until `Wait`, not backend descriptors, so the during-run bound now excludes `anon_inode:[pidfd]`. The after-`Wait` check still compares the full descriptor count with the baseline, and it passed.
+Status: **VERIFIED**. Code evidence: run #195 (A-14 design), #197 (A14-R1..R3) and #199 (A14-R1b/R3b). See "CI history" below for the full run-to-commit mapping. For e8d262f (#195):
 
 ### Problems found in the A-11 design (commit 5e45456)
 
@@ -132,7 +166,8 @@ Duplicates share the open file description, so the verified object identity (sam
 | Close vs Close | Idempotent. |
 | EnableExecution vs Close | After `Close`, no backend is installed; one produced concurrently is closed. |
 | Repeated EnableExecution | The previous backend is closed when replaced; a failed proof disables execution. |
-| Registry.Close vs in-flight tool | No waiting: an in-flight command keeps its duplicates (`TestRegistryCloseDoesNotBreakInflightSandboxCommand`, real bwrap); a call that has not yet wrapped fails closed. |
+| `closeExecution` vs in-flight sandbox command | **Supported and tested.** `closeExecution` takes `execMu`, removes the backend from the registry, and closes it after releasing the lock. A call that already holds a `sandbox.Command` keeps running on its private descriptors; a call that has not yet wrapped fails closed. Tested by `TestRegistryDisableExecutionConcurrentWithGoVerify` (real sandboxed `go_verify` racing `closeExecution`, under `-race`) and `TestRegistryCloseDoesNotBreakInflightSandboxCommand` (command created before shutdown). |
+| Full `Registry.Close` vs in-flight tool execution | **Not supported (ACCEPTED RISK).** Besides `closeExecution`, `Registry.Close` closes the workspace root and browser sessions and stops shadow retention. Those resources are not synchronized for concurrent shutdown, and Phase A adds no global tool quiescence. Callers must not call `Registry.Close` while a tool call is running. |
 
 Lock order: `Registry.execMu` is never held while calling into the backend except `Close` after release of the field (it is released before `Close` runs). `b.mu` is never held while calling `Command` methods. `Command.mu` is held across `cmd.Start` only.
 
@@ -184,7 +219,8 @@ Two runs (read-only, writable workspace). Required checks: six namespaces, `net.
 4. `/proc` must be mounted in the host.
 5. The proof is point-in-time and does not prove seccomp.
 6. No cryptographic signature of the install; trust rests on ownership and permissions.
-7. Backend-lifetime descriptors: `Close` must not race with command starts.
+7. Full `Registry.Close` is not safe to run concurrently with tool execution (workspace root, browser sessions and shadow retention are not synchronized for shutdown). Only its sandbox part, `closeExecution`, is concurrency-safe and tested. Pre-existing; not addressed in Phase A (ACCEPTED RISK).
+   - Backend shutdown itself is not a residual risk: after A-14 the backend owns only its verified bwrap and cached helper descriptors, each `sandbox.Command` owns private duplicates and its own (uncached) target descriptor, and `Backend.Close` does not invalidate a command that has already been created.
 8. setuid bwrap (some distributions) was not exercised; CI's bwrap is not setuid.
 
 ## Not verified
