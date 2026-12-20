@@ -312,6 +312,7 @@ func checkEnv(c *collector, rep *proofproto.Report, exp proofproto.Expectation) 
 	rep.EnvKeys = keys
 	want := append([]string(nil), exp.EnvKeys...)
 	sort.Strings(want)
-	c.add("env.exact", strings.Join(keys, "\x00") == strings.Join(want, "\x00"),
-		"environment keys %v, want %v", keys, want)
+	pwdOK := os.Getenv("PWD") == "/workspace" // exported by bwrap for --chdir
+	c.add("env.exact", pwdOK && strings.Join(keys, "\x00") == strings.Join(want, "\x00"),
+		"environment keys %v, want %v (PWD=%q)", keys, want, os.Getenv("PWD"))
 }

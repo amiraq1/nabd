@@ -510,9 +510,10 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 		CanaryPath:  canaryPath,
 		MemoryLimit: uint64(mem),
 		ProcLimit:   uint64(proofProcesses),
-		EnvKeys:     []string{"HOME"},
-		MaskedFile:  maskedFile,
-		MaskedDir:   maskedDir,
+		// bwrap itself exports PWD for --chdir /workspace; nothing else.
+		EnvKeys:    []string{"HOME", "PWD"},
+		MaskedFile: maskedFile,
+		MaskedDir:  maskedDir,
 	}
 	arg, err := exp.Marshal()
 	if err != nil {
