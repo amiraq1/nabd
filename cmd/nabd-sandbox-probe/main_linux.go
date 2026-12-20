@@ -1,68 +1,282 @@
 //go:build linux && !android
 
-// nabd-sandbox-probe runs only inside the sandbox and exits successfully only
-// if every promised restriction is actually enforced. It is shipped next to
-// the agent and used by sandbox.Prove at startup, so failing to install it
-// keeps external execution disabled.
+// nabd-sandbox-probe runs only inside the sandbox. It receives a structured
+// expectation from the host as its single argument, measures the isolation it
+// actually observes, and prints one JSON report. It does not decide success on
+// the host's behalf: the host verifies the report against facts it
+// established itself (namespace identifiers, a canary file, resource limits).
+// A missing, untrusted or failing probe keeps external execution disabled.
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
-	"strconv"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
 
+	"github.com/amiraq1/nabd/internal/sandbox/proofproto"
 	"golang.org/x/sys/unix"
 )
 
-func fail(format string, args ...any) {
+type collector struct {
+	checks []proofproto.Check
+}
+
+func (c *collector) add(name string, ok bool, format string, args ...any) {
+	chk := proofproto.Check{Name: name, OK: ok}
+	if format != "" {
+		chk.Detail = fmt.Sprintf(format, args...)
+	}
+	c.checks = append(c.checks, chk)
+}
+
+func errnoName(err error) string {
+	var en syscall.Errno
+	if errors.As(err, &en) {
+		return unix.ErrnoName(en)
+	}
+	return ""
+}
+
+func fatal(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "sandbox-proof-failed: "+format+"\n", args...)
 	os.Exit(1)
 }
 
 func main() {
-	if _, err := os.Stat("/etc/passwd"); !errors.Is(err, os.ErrNotExist) {
-		fail("host /etc/passwd is visible: %v", err)
+	if len(os.Args) != 2 {
+		fatal("usage: nabd-sandbox-probe EXPECTATION_JSON")
 	}
-	if err := os.WriteFile("/nabd-proof-ro", []byte("x"), 0o600); err == nil {
-		fail("sandbox root was writable")
+	var exp proofproto.Expectation
+	if err := json.Unmarshal([]byte(os.Args[1]), &exp); err != nil {
+		fatal("invalid expectation: %v", err)
 	}
-	if err := os.WriteFile("/nabd/proof-ro", []byte("x"), 0o600); err == nil {
-		fail("sandbox /nabd parent was writable")
+	if exp.Version != proofproto.Version || exp.Nonce == "" {
+		fatal("unsupported expectation")
 	}
-	if _, err := os.Stat("/usr"); err == nil {
-		if err := os.WriteFile("/usr/nabd-proof-ro", []byte("x"), 0o600); err == nil {
-			fail("sandbox /usr parent was writable")
+
+	// Descriptors are inspected first, before the runtime opens its own.
+	var c collector
+	checkFDs(&c)
+
+	rep := proofproto.Report{
+		Version:    proofproto.Version,
+		Nonce:      exp.Nonce,
+		Mode:       exp.Mode,
+		Namespaces: map[string]string{},
+		Rlimits:    map[string]proofproto.Limit{},
+	}
+
+	checkNamespaces(&c, &rep, exp)
+	checkNetwork(&c, &rep, exp)
+	checkFilesystem(&c, &rep, exp)
+	checkLimits(&c, &rep, exp)
+	checkEnv(&c, &rep, exp)
+
+	rep.Checks = c.checks
+	out, err := json.Marshal(rep)
+	if err != nil {
+		fatal("encode report: %v", err)
+	}
+	fmt.Println(string(out))
+	// The exit status reflects the probe's own verdict; the host additionally
+	// verifies the report itself.
+	for _, ch := range rep.Checks {
+		if !ch.OK {
+			fmt.Fprintf(os.Stderr, "sandbox-proof-failed: %s: %s\n", ch.Name, ch.Detail)
+			os.Exit(1)
 		}
 	}
-	if err := os.WriteFile("/workspace/must-not-exist", []byte("x"), 0o600); err == nil {
-		fail("workspace was writable in a read-only profile")
+}
+
+// checkFDs rejects any inherited descriptor above stderr. The limiter closes
+// them; the verified-bwrap descriptor must not reach the sandboxed program.
+func checkFDs(c *collector) {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		c.add("proc.fds_clean", false, "cannot list /proc/self/fd: %v", err)
+		return
 	}
-	if err := verifyNetIsolation(
-		os.Getenv("EXPECT_BLOCKED_ADDR"),
-		os.Getenv("EXPECT_HOST_NETNS"),
-		func() (string, error) { return os.Readlink("/proc/self/ns/net") },
-		snapshotSystemInterfaces,
-	); err != nil {
-		fail("%v", err)
+	var leaked []string
+	for _, e := range entries {
+		if e.Name() == "0" || e.Name() == "1" || e.Name() == "2" {
+			continue
+		}
+		// The directory handle used for this listing is already closed, so its
+		// own entry no longer resolves and is ignored.
+		if _, err := os.Readlink("/proc/self/fd/" + e.Name()); err != nil {
+			continue
+		}
+		leaked = append(leaked, e.Name())
 	}
-	expectMem, err := strconv.ParseUint(os.Getenv("EXPECT_MEM"), 10, 64)
-	if err != nil || expectMem == 0 {
-		fail("missing expected memory limit")
+	sort.Strings(leaked)
+	c.add("proc.fds_clean", len(leaked) == 0, "inherited descriptors: %v", leaked)
+}
+
+func checkNamespaces(c *collector, rep *proofproto.Report, exp proofproto.Expectation) {
+	for _, ns := range proofproto.Namespaces {
+		child, err := os.Readlink("/proc/self/ns/" + ns)
+		host := exp.HostNS[ns]
+		switch {
+		case err != nil || child == "":
+			c.add("ns."+ns, false, "cannot read %s namespace: %v", ns, err)
+		case host == "":
+			c.add("ns."+ns, false, "host %s namespace was not provided", ns)
+		case child == host:
+			rep.Namespaces[ns] = child
+			c.add("ns."+ns, false, "shares the host namespace %s", child)
+		default:
+			rep.Namespaces[ns] = child
+			c.add("ns."+ns, true, "")
+		}
 	}
-	expectProcs, err := strconv.ParseUint(os.Getenv("EXPECT_PROCS"), 10, 64)
-	if err != nil || expectProcs == 0 {
-		fail("missing expected process limit")
+}
+
+func checkNetwork(c *collector, rep *proofproto.Report, exp proofproto.Expectation) {
+	conn, err := net.DialTimeout("tcp", exp.BlockedAddr, 500*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		rep.DialErrno = ""
+		c.add("net.dial_blocked", false, "connected to host loopback listener %s", exp.BlockedAddr)
+	} else {
+		rep.DialErrno = errnoName(err)
+		c.add("net.dial_blocked", proofproto.DialErrnoExplainsBlock(rep.DialErrno),
+			"dial failed with unexplained error %q: %v", rep.DialErrno, err)
 	}
-	var rl unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_AS, &rl); err != nil || rl.Cur != expectMem || rl.Max != expectMem {
-		fail("RLIMIT_AS is cur=%d max=%d, want %d (err=%v)", rl.Cur, rl.Max, expectMem, err)
+
+	ifaces, err := snapshotSystemInterfaces()
+	if err != nil {
+		c.add("net.loopback_only", false, "inspect interfaces: %v", err)
+		return
 	}
-	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &rl); err != nil || rl.Cur != expectProcs || rl.Max != expectProcs {
-		fail("RLIMIT_NPROC is cur=%d max=%d, want %d (err=%v)", rl.Cur, rl.Max, expectProcs, err)
+	for _, iface := range ifaces {
+		item := proofproto.Iface{Name: iface.Name, Loopback: iface.Flags&net.FlagLoopback != 0}
+		for _, ip := range iface.IPs {
+			if ip != nil {
+				item.Addrs = append(item.Addrs, ip.String())
+			}
+		}
+		rep.Interfaces = append(rep.Interfaces, item)
 	}
-	if err := unix.Getrlimit(unix.RLIMIT_CORE, &rl); err != nil || rl.Cur != 0 || rl.Max != 0 {
-		fail("RLIMIT_CORE is cur=%d max=%d, want 0 (err=%v)", rl.Cur, rl.Max, err)
+	if err := verifyIsolatedInterfaces(ifaces); err != nil {
+		c.add("net.loopback_only", false, "%v", err)
+		return
 	}
-	fmt.Println("sandbox-proof-ok")
+	c.add("net.loopback_only", true, "")
+}
+
+func writeFails(path string) (bool, string) {
+	err := os.WriteFile(path, []byte("x"), 0o600)
+	if err == nil {
+		_ = os.Remove(path)
+		return false, "write succeeded"
+	}
+	return true, errnoName(err)
+}
+
+func missing(path string) bool {
+	_, err := os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func checkFilesystem(c *collector, rep *proofproto.Report, exp proofproto.Expectation) {
+	c.add("fs.etc_hidden", missing("/etc/passwd"), "host /etc/passwd is visible")
+
+	var visible []string
+	for _, p := range []string{"/etc", "/home", "/root", "/var", "/run", "/sys", "/boot"} {
+		if !missing(p) {
+			visible = append(visible, p)
+		}
+	}
+	c.add("fs.sensitive_hidden", len(visible) == 0, "visible host paths: %v", visible)
+
+	// The canary is read by absolute path and by its parent directory.
+	_, err := os.ReadFile(exp.CanaryPath)
+	rep.CanaryErrno = errnoName(err)
+	if err == nil {
+		rep.CanaryErrno = ""
+	}
+	c.add("fs.canary_hidden", rep.CanaryErrno == "ENOENT" && missing(filepath.Dir(exp.CanaryPath)),
+		"host canary lookup result %q", rep.CanaryErrno)
+
+	ok1, why1 := writeFails("/nabd-proof-ro")
+	c.add("fs.root_readonly", ok1, "sandbox root: %s", why1)
+	ok2, why2 := writeFails("/nabd/proof-ro")
+	c.add("fs.nabd_readonly", ok2, "sandbox /nabd: %s", why2)
+
+	tmpPath := "/tmp/nabd-proof-" + exp.Nonce
+	werr := os.WriteFile(tmpPath, []byte(exp.Nonce), 0o600)
+	var back []byte
+	if werr == nil {
+		back, werr = os.ReadFile(tmpPath)
+		_ = os.Remove(tmpPath)
+	}
+	c.add("fs.tmp_writable", werr == nil && string(back) == exp.Nonce, "/tmp write: %v", werr)
+
+	switch exp.Mode {
+	case proofproto.ModeReadOnly:
+		ok, why := writeFails("/workspace/must-not-exist")
+		c.add("fs.workspace_readonly", ok, "workspace: %s", why)
+	case proofproto.ModeWritable:
+		path := "/workspace/nabd-proof-write-" + exp.Nonce
+		err := os.WriteFile(path, []byte(exp.Nonce), 0o600)
+		c.add("fs.workspace_writable", err == nil, "workspace write: %v", err)
+	}
+
+	// Masks: the host placed a non-empty secret file and a non-empty directory
+	// there; inside the sandbox they must read as empty.
+	size := int64(-1)
+	if f, err := os.Open(filepath.Join("/workspace", exp.MaskedFile)); err == nil {
+		data, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+		_ = f.Close()
+		size = int64(len(data))
+	}
+	rep.MaskedFileSize = &size
+	c.add("fs.masked_file_hidden", size == 0, "masked file length %d", size)
+
+	n := -1
+	if entries, err := os.ReadDir(filepath.Join("/workspace", exp.MaskedDir)); err == nil {
+		n = len(entries)
+	}
+	rep.MaskedDirEntries = &n
+	c.add("fs.masked_dir_hidden", n == 0, "masked directory entries %d", n)
+}
+
+func checkLimits(c *collector, rep *proofproto.Report, exp proofproto.Expectation) {
+	for _, lim := range []struct {
+		key, name string
+		res       int
+		want      uint64
+	}{
+		{"as", "RLIMIT_AS", unix.RLIMIT_AS, exp.MemoryLimit},
+		{"nproc", "RLIMIT_NPROC", unix.RLIMIT_NPROC, exp.ProcLimit},
+		{"core", "RLIMIT_CORE", unix.RLIMIT_CORE, 0},
+	} {
+		var rl unix.Rlimit
+		err := unix.Getrlimit(lim.res, &rl)
+		rep.Rlimits[lim.key] = proofproto.Limit{Cur: rl.Cur, Max: rl.Max}
+		c.add("rlimit."+lim.key, err == nil && rl.Cur == lim.want && rl.Max == lim.want,
+			"%s cur=%d max=%d want=%d err=%v", lim.name, rl.Cur, rl.Max, lim.want, err)
+	}
+}
+
+func checkEnv(c *collector, rep *proofproto.Report, exp proofproto.Expectation) {
+	var keys []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	rep.EnvKeys = keys
+	want := append([]string(nil), exp.EnvKeys...)
+	sort.Strings(want)
+	c.add("env.exact", strings.Join(keys, "\x00") == strings.Join(want, "\x00"),
+		"environment keys %v, want %v", keys, want)
 }

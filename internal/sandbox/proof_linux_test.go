@@ -39,12 +39,19 @@ func setupHelpers(t *testing.T) (string, string) {
 
 func requireBwrap(t *testing.T) *linuxBackend {
 	t.Helper()
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("bubblewrap is not installed; sandbox cannot be proven here")
-	}
 	b, ok := Current().(*linuxBackend)
-	if !ok || !b.Available() {
-		t.Fatal("linux backend unavailable although bwrap exists")
+	if !ok {
+		t.Fatal("linux backend has an unexpected type")
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if !b.Available() {
+		// An installed but rejected bubblewrap is a failure, not an absence.
+		for _, p := range defaultBwrapCandidates {
+			if _, err := os.Lstat(p); err == nil {
+				t.Fatalf("bubblewrap exists at %s but is not trusted: %s", p, b.UnavailableReason())
+			}
+		}
+		t.Skip("bubblewrap is not installed; sandbox cannot be proven here")
 	}
 	return b
 }
@@ -258,6 +265,73 @@ func main() {
 		cancel()
 		if runErr != nil {
 			t.Fatalf("sandbox ro_probe (writable=%v) failed: %v\n%s", writable, runErr, out)
+		}
+	}
+}
+
+// TestLinuxSandboxDoesNotLeakHostSecrets runs a real sandboxed program that
+// prints its environment and open descriptors.
+func TestLinuxSandboxDoesNotLeakHostSecrets(t *testing.T) {
+	const marker = "host-secret-marker-5c1e"
+	for _, k := range []string{"NABD_SECRET_MARKER", "NABD_API_KEY", "GITHUB_TOKEN"} {
+		t.Setenv(k, marker)
+	}
+	b := requireBwrap(t)
+	setupHelpers(t)
+	src := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	for _, e := range os.Environ() {
+		fmt.Println("ENV", e)
+	}
+	ents, _ := os.ReadDir("/proc/self/fd")
+	for _, e := range ents {
+		if l, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil {
+			fmt.Println("FD", e.Name(), l)
+		}
+	}
+}
+`
+	dir := t.TempDir()
+	srcFile := filepath.Join(dir, "envdump.go")
+	if err := os.WriteFile(srcFile, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "envdump")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, srcFile)
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("test setup: build: %v: %s", err, out)
+	}
+	cmd, err := b.Wrap(context.Background(), Profile{
+		WorkDir: t.TempDir(), Env: []string{"HOME=/tmp"},
+		MemoryLimitBytes: proofMemory, ProcessLimit: proofProcesses,
+	}, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandboxed run failed: %v: %s", err, out)
+	}
+	text := string(out)
+	if strings.Contains(text, marker) || strings.Contains(text, "NABD_") || strings.Contains(text, "GITHUB_TOKEN") {
+		t.Fatalf("security failure: host secret visible inside the sandbox:\n%s", text)
+	}
+	if !strings.Contains(text, "ENV HOME=/tmp") {
+		t.Fatalf("sandbox environment is missing the profile variable:\n%s", text)
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "FD ") {
+			f := strings.Fields(line)
+			if f[1] != "0" && f[1] != "1" && f[1] != "2" {
+				t.Fatalf("security failure: inherited descriptor reached the sandboxed program: %s", line)
+			}
 		}
 	}
 }

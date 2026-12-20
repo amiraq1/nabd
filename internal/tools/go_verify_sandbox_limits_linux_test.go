@@ -418,7 +418,11 @@ func TestGoVerifyFailsClosedWhenBubblewrapDisappears(t *testing.T) {
 	prepareProbeModule(t, workspace)
 	writeProbePackage(t, workspace, "fsprobe", "fs_test.go", probeFS)
 
+	// Bubblewrap is no longer discovered through PATH. Losing it is simulated
+	// by an explicit selection of a path that does not exist; there must be no
+	// fallback to the default locations or to PATH.
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("NABD_BWRAP_PATH", filepath.Join(t.TempDir(), "bwrap-gone"))
 	if err := r.EnableExecution(context.Background()); err == nil {
 		t.Fatal("EnableExecution succeeded without bubblewrap on PATH")
 	}

@@ -136,6 +136,44 @@ jobs:
             fi
           done
 
+      # Phase A: bubblewrap trust chain, descriptor-bound execution and the
+      # structured behavioural proof. Every named test must pass; a skip, a
+      # rename or a filtered-out test fails the job. No fake bwrap is placed in
+      # the runner environment: the tests build their own fakes in temp dirs.
+      - name: prove trusted bwrap chain and behavioural attestation (fails on skip)
+        run: |
+          set -euo pipefail
+          out="$(go test ./internal/sandbox/... -count=1 -v -run '^(TestSandbox|TestLinuxSandbox)' 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
+            echo "::error::a Phase A trust or proof test was skipped"
+            exit 1
+          fi
+          for name in \
+            TestSandboxIgnoresMaliciousPATHBwrap \
+            TestSandboxExplicitBwrapPathGetsNoExtraTrust \
+            TestSandboxRejectsUntrustedBwrapPermissions \
+            TestSandboxRejectsUntrustedBwrapParentDirectory \
+            TestSandboxExecUsesVerifiedFileDescriptor \
+            TestSandboxRejectsReplacedBwrapPath \
+            TestSandboxClosesHandlesOnSuccessFailureAndCancel \
+            TestSandboxRunsDynamicELFFromVerifiedFileDescriptor \
+            TestSandboxRejectsFakeBwrapProof \
+            TestSandboxProofRejectsHostNamespace \
+            TestSandboxProofRejectsVisibleHostCanary \
+            TestSandboxProofRejectsHostNetworkAccess \
+            TestSandboxProofVerifiesResourceLimits \
+            TestSandboxRejectsUntrustedProbeBinary \
+            TestSandboxRejectsUntrustedLimiterBinary \
+            TestSandboxFailsClosedWhenProofIsIncomplete \
+            TestSandboxHostEnvIsHardened \
+            TestSandboxDoesNotLeakHostSecrets \
+            TestSandboxUnavailableBackendFailsClosed \
+            TestLinuxSandboxDoesNotLeakHostSecrets \
+            TestLinuxSandboxProof; do
+            grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
+          done
+
       # NB-MCP-01: the MCP process lifecycle proofs must run and pass by name.
       # `-run '^TestSandboxMCP'` selects them, and the loop below fails the job
       # if one was skipped, renamed or filtered out.

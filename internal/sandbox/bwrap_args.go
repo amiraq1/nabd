@@ -64,35 +64,47 @@ func buildBwrapArgs(p Profile, limiter, absTarget string, args ...string) []stri
 	return bwrapArgs
 }
 
-var bwrapAllowedHostEnv = []string{
-	"PATH",
-	"LANG",
-	"LC_ALL",
-	"LC_CTYPE",
-	"TZ",
-	"TMPDIR",
-}
+// bwrapHostPath is the fixed PATH given to the bwrap process itself. The host
+// PATH is never forwarded: bwrap is executed from a verified descriptor and
+// the sandboxed command is addressed by absolute path, so no lookup depends on
+// an attacker-influenced PATH.
+const bwrapHostPath = "/usr/bin:/bin"
 
-// bwrapHostEnv builds a minimal non-secret environment for the bwrap binary itself
-// so host secrets (NABD_API_KEY, NABD_AUDIT_ANCHOR, NABD_FIRECRAWL_API_KEY, etc.)
-// are never inherited by bubblewrap even before --clearenv executes.
+// bwrapAllowedHostEnv lists the only host variables that reach bwrap, and only
+// locale/time-zone settings. TMPDIR, HOME, LD_*, proxy variables, tokens and
+// every NABD_* variable are dropped.
+var bwrapAllowedHostEnv = []string{"LANG", "LC_ALL", "LC_CTYPE", "TZ"}
+
+// bwrapHostEnv builds a minimal non-secret environment for the bwrap binary
+// itself so host secrets (NABD_API_KEY, NABD_AUDIT_ANCHOR, ...) are never
+// inherited by bubblewrap even before --clearenv executes.
 func bwrapHostEnv() []string {
 	return filterBwrapHostEnv(os.LookupEnv)
 }
 
-func filterBwrapHostEnv(lookup func(string) (string, bool)) []string {
-	env := make([]string, 0, len(bwrapAllowedHostEnv)+1)
-	hasPath := false
-	for _, key := range bwrapAllowedHostEnv {
-		if val, ok := lookup(key); ok {
-			if key == "PATH" {
-				hasPath = true
-			}
-			env = append(env, key+"="+val)
+// safeLocaleValue accepts the characters that appear in real locale and zone
+// names and nothing that could smuggle control characters or separators.
+func safeLocaleValue(v string) bool {
+	if v == "" || len(v) > 64 {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_', r == '.', r == '-', r == '@', r == '/', r == '+', r == ':':
+		default:
+			return false
 		}
 	}
-	if !hasPath {
-		env = append(env, "PATH=/usr/bin:/bin")
+	return true
+}
+
+func filterBwrapHostEnv(lookup func(string) (string, bool)) []string {
+	env := []string{"PATH=" + bwrapHostPath}
+	for _, key := range bwrapAllowedHostEnv {
+		if val, ok := lookup(key); ok && safeLocaleValue(val) {
+			env = append(env, key+"="+val)
+		}
 	}
 	return env
 }

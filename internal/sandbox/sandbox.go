@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -107,12 +108,25 @@ func Enabled(ctx context.Context, optIn bool) (Backend, error) {
 	}
 	b := Current()
 	if b == nil || !b.Available() {
-		return nil, fmt.Errorf("%w: no supported isolation backend", ErrUnavailable)
+		reason := "no supported isolation backend"
+		if r, ok := b.(interface{ UnavailableReason() string }); ok && r.UnavailableReason() != "" {
+			reason += ": " + r.UnavailableReason()
+		}
+		releaseBackend(b)
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, reason)
 	}
 	if err := b.Prove(ctx); err != nil {
+		releaseBackend(b)
 		return nil, fmt.Errorf("%w: proof failed: %v", ErrUnavailable, err)
 	}
 	return b, nil
+}
+
+// releaseBackend closes the descriptors a rejected backend holds.
+func releaseBackend(b Backend) {
+	if c, ok := b.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 // Validate checks a profile before a backend uses it. It rejects relative
