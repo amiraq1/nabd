@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$(go test ./internal/sandbox/... ./internal/tools/... -count=1 -v \
-            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestGoVerifyFailsClosedForMissingAndUntrustedBwrap|TestRegistryCloseDoesNotBreakInflightSandboxCommand|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
+            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestGoVerifyFailsClosedForMissingAndUntrustedBwrap|TestRegistryCloseDoesNotBreakInflightSandboxCommand|TestRegistryDisableExecutionConcurrentWithGoVerify|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::isolation tests were skipped; bwrap or user namespaces are missing"
@@ -131,6 +131,7 @@ jobs:
             TestGoVerifyFailsClosedWhenBubblewrapDisappears \
             TestGoVerifyFailsClosedForMissingAndUntrustedBwrap \
             TestRegistryCloseDoesNotBreakInflightSandboxCommand \
+            TestRegistryDisableExecutionConcurrentWithGoVerify \
             TestLinuxSandboxProof; do
             if ! grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out"; then
               echo "::error::required isolation test did not pass: ${name}"
@@ -163,7 +164,7 @@ jobs:
       - name: prove trusted bwrap chain and behavioural attestation (fails on skip)
         run: |
           set -euo pipefail
-          out="$(go test ./internal/sandbox/... -count=1 -v -run '^(TestSandbox|TestLinuxSandbox|TestBackendClose)' 2>&1)" || { echo "$out"; exit 1; }
+          out="$(go test ./internal/sandbox/... -count=1 -v -run '^(TestSandbox|TestLinuxSandbox|TestBackendClose|TestCommand)' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::a Phase A trust or proof test was skipped"
@@ -204,6 +205,9 @@ jobs:
             TestBackendCloseConcurrentWithWrap \
             TestBackendCloseConcurrentWithProve \
             TestBackendCloseIsIdempotent \
+            TestBackendCloseDuringProveFailsClosed \
+            TestCommandStartSucceedsDespiteReleaseFailure \
+            TestCommandKillProcessGroupOnCancelIsAtomic \
             TestSandboxTargetReplacementWhileCommandActive \
             TestSandboxDescriptorCountsReturnToBaseline \
             TestSandboxFDLifecycleCloseIsIdempotent \

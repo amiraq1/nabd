@@ -35,12 +35,17 @@ var errCommandStarted = errors.New("sandbox command already started")
 // type. Callers must call Close on a Command they do not start; calling Close
 // after Start is a harmless no-op.
 type Command struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	owned   []*os.File
-	started bool
-	closed  bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	owned      []*os.File
+	started    bool
+	closed     bool
+	releaseErr error
 }
+
+// closeOwnedFile closes one owned descriptor. It is a variable only so tests
+// can inject a close failure.
+var closeOwnedFile = (*os.File).Close
 
 func newCommand(cmd *exec.Cmd, owned []*os.File) *Command {
 	return &Command{cmd: cmd, owned: owned}
@@ -50,7 +55,7 @@ func newCommand(cmd *exec.Cmd, owned []*os.File) *Command {
 func (c *Command) releaseLocked() error {
 	var errs []error
 	for _, f := range c.owned {
-		if err := f.Close(); err != nil {
+		if err := closeOwnedFile(f); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -103,6 +108,12 @@ func (c *Command) SetStderr(w io.Writer) error {
 
 // Start starts the process. It may be called once. The owned descriptors are
 // released before Start returns, whatever the outcome.
+//
+// Contract: Start returns a non-nil error if and only if no process was
+// started. A failure to release a parent-side descriptor after a successful
+// start is not reported here (the process is running and the caller must
+// Wait for it); it is kept for ReleaseErr. On Linux close(2) frees the
+// descriptor even when it reports an error, so nothing stays allocated.
 func (c *Command) Start() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -110,11 +121,24 @@ func (c *Command) Start() error {
 		return err
 	}
 	c.started = true
-	err := c.cmd.Start()
+	startErr := c.cmd.Start()
 	// os/exec returns from a successful Start only after the child has
 	// exec'd with its own copies of ExtraFiles; after a failed Start there is
 	// no child. Either way the parent copies are no longer needed.
-	return errors.Join(err, c.releaseLocked())
+	relErr := c.releaseLocked()
+	if startErr != nil {
+		return errors.Join(startErr, relErr)
+	}
+	c.releaseErr = relErr
+	return nil
+}
+
+// ReleaseErr reports a failure to release parent-side descriptors after a
+// successful Start. It is diagnostic only.
+func (c *Command) ReleaseErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.releaseErr
 }
 
 // Wait waits for a started process to exit.

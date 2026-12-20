@@ -7,6 +7,13 @@ import (
 	"syscall"
 )
 
+func (c *Command) setProcessGroupLocked() {
+	if c.cmd.SysProcAttr == nil {
+		c.cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	c.cmd.SysProcAttr.Setpgid = true
+}
+
 // SetProcessGroup puts the child in its own process group. Only valid before
 // Start.
 func (c *Command) SetProcessGroup() error {
@@ -15,22 +22,21 @@ func (c *Command) SetProcessGroup() error {
 	if err := c.configurable(); err != nil {
 		return err
 	}
-	if c.cmd.SysProcAttr == nil {
-		c.cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	c.cmd.SysProcAttr.Setpgid = true
+	c.setProcessGroupLocked()
 	return nil
 }
 
 // KillProcessGroupOnCancel puts the child in its own process group and kills
 // the whole group when the command's context ends, so grandchildren cannot
-// outlive a cancelled call. Only valid before Start.
+// outlive a cancelled call. Only valid before Start. Both settings are applied
+// in one critical section: a concurrent Start sees either neither or both.
 func (c *Command) KillProcessGroupOnCancel() error {
-	if err := c.SetProcessGroup(); err != nil {
-		return err
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.configurable(); err != nil {
+		return err
+	}
+	c.setProcessGroupLocked()
 	cmd := c.cmd
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {

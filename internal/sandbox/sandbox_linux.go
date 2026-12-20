@@ -60,6 +60,10 @@ type backendConfig struct {
 	// bindFD, when non-nil, replaces the runtime detection of bubblewrap
 	// --ro-bind-fd support. Unexported test seam only.
 	bindFD *bool
+	// afterProbeRun, when non-nil, runs after the probe has exited and before
+	// the result is accepted. Unexported test seam for deterministic
+	// interleavings; production code never sets it.
+	afterProbeRun func()
 }
 
 func productionConfig() backendConfig {
@@ -454,6 +458,12 @@ func (b *linuxBackend) Prove(ctx context.Context) error {
 			return fmt.Errorf("sandbox proof (%s workspace) rejected: %w", mode, err)
 		}
 	}
+	// Contract: Prove succeeds only if the backend stayed open for the whole
+	// proof. A Close that happened while the probe ran (its Command keeps
+	// working on private duplicates) must not yield a "proven" closed backend.
+	if !b.Available() {
+		return fmt.Errorf("%w: backend was closed during the proof", ErrUnavailable)
+	}
 	return nil
 }
 
@@ -597,6 +607,9 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("probe did not complete: %v: %s", err, strings.TrimSpace(stderr.buf.String()))
+	}
+	if hook := b.cfg.afterProbeRun; hook != nil {
+		hook()
 	}
 	if err := proofproto.Verify(exp, stdout.buf.Bytes()); err != nil {
 		return fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(stderr.buf.String()))

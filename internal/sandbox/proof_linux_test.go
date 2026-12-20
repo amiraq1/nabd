@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -346,5 +347,37 @@ func main() {
 				t.Fatalf("security failure: inherited descriptor reached the sandboxed program: %s", line)
 			}
 		}
+	}
+}
+
+// TestBackendCloseDuringProveFailsClosed closes the backend at a fixed point:
+// after the probe has run successfully inside the real sandbox and before the
+// result is accepted. The probe's Command keeps working on its own
+// descriptors, so without the final check Prove would report success for a
+// closed backend. A14-R3. TestLinuxSandboxProof is the positive control (same
+// probe, same bwrap, no Close).
+func TestBackendCloseDuringProveFailsClosed(t *testing.T) {
+	requireBwrap(t)
+	setupHelpers(t)
+	cfg := productionConfig()
+	var b *linuxBackend
+	var closes int
+	cfg.afterProbeRun = func() {
+		closes++
+		_ = b.Close()
+	}
+	b = newLinuxBackend(cfg)
+	t.Cleanup(func() { _ = b.Close() })
+	if !b.Available() {
+		t.Fatalf("test setup: %s", b.UnavailableReason())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	err := b.Prove(ctx)
+	if closes == 0 {
+		t.Fatalf("test setup: the probe never completed, so the hook never ran: %v", err)
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("security failure: Prove = %v after the backend was closed during the proof, want ErrUnavailable", err)
 	}
 }

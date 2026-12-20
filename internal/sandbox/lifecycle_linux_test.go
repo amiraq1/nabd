@@ -701,3 +701,81 @@ func fileFDCount(t *testing.T) (int, []string) {
 	}
 	return len(kinds), kinds
 }
+
+// Commands created before a backend Close keep working, and a Command whose
+// parent-side release fails after a successful start still reports success
+// (the process runs and must be waited for). A14-R1.
+func TestCommandStartSucceedsDespiteReleaseFailure(t *testing.T) {
+	b, _ := lifecycleBackend(t, programOriginal)
+	injected := errors.New("injected close failure")
+	old := closeOwnedFile
+	closeOwnedFile = func(f *os.File) error { _ = f.Close(); return injected }
+	t.Cleanup(func() { closeOwnedFile = old })
+
+	b.mu.RLock()
+	cmd := b.fdCommandLocked(context.Background(), nil)
+	b.mu.RUnlock()
+	var out bytes.Buffer
+	_ = cmd.SetStdout(&out)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start reported %v although the process started; the caller would never Wait", err)
+	}
+	if cmd.Process() == nil {
+		t.Fatal("no process after a successful Start")
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "ORIGINAL" {
+		t.Fatalf("unexpected output %q", out.String())
+	}
+	if !errors.Is(cmd.ReleaseErr(), injected) {
+		t.Fatalf("ReleaseErr = %v, want the injected failure", cmd.ReleaseErr())
+	}
+
+	// A failed start still reports both the start error and the release error.
+	b.mu.RLock()
+	bad := b.fdCommandLocked(context.Background(), nil)
+	b.mu.RUnlock()
+	bad.cmd.Dir = filepath.Join(t.TempDir(), "gone")
+	err := bad.Start()
+	if err == nil || !errors.Is(err, injected) || bad.Process() != nil {
+		t.Fatalf("failed Start = %v (process %v), want the start error joined with the release error", err, bad.Process())
+	}
+}
+
+// KillProcessGroupOnCancel must apply its settings atomically with respect to
+// Start: if it reports an error because Start won, it must not have changed
+// the command. A14-R2.
+func TestCommandKillProcessGroupOnCancelIsAtomic(t *testing.T) {
+	b, _ := lifecycleBackend(t, programOriginal)
+	for i := 0; i < 200; i++ {
+		b.mu.RLock()
+		cmd := b.fdCommandLocked(context.Background(), nil)
+		b.mu.RUnlock()
+		gate := make(chan struct{})
+		var cfgErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			cfgErr = cmd.KillProcessGroupOnCancel()
+		}()
+		close(gate)
+		startErr := cmd.Start()
+		wg.Wait()
+		if startErr == nil {
+			_ = cmd.Wait()
+		}
+		cmd.mu.Lock()
+		pgid := cmd.cmd.SysProcAttr != nil && cmd.cmd.SysProcAttr.Setpgid
+		cmd.mu.Unlock()
+		if cfgErr != nil && pgid {
+			t.Fatalf("iteration %d: configuration failed (%v) but left Setpgid applied: partial configuration", i, cfgErr)
+		}
+		if cfgErr == nil && !pgid {
+			t.Fatalf("iteration %d: configuration succeeded but Setpgid is missing", i)
+		}
+	}
+}

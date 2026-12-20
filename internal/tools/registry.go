@@ -94,6 +94,23 @@ type Registry struct {
 	execClosed bool
 }
 
+// closeExecution permanently disables external execution and releases the
+// backend. It is safe to call concurrently with tool calls: a call that already
+// holds a sandbox.Command keeps running on its own descriptors, and any later
+// call fails closed. The rest of Registry.Close (workspace root, browser) is
+// not designed to run concurrently with tool execution.
+func (r *Registry) closeExecution() error {
+	r.execMu.Lock()
+	r.execClosed = true
+	sb := r.sandbox
+	r.sandbox = nil
+	r.execMu.Unlock()
+	if sb != nil {
+		return sb.Close()
+	}
+	return nil
+}
+
 // sandboxEnabled is the proof gate. It is a variable only so that lifecycle
 // tests can supply controlled backends; production code never reassigns it.
 var sandboxEnabled = sandbox.Enabled
@@ -295,15 +312,7 @@ func (r *Registry) Close() error {
 	if r == nil {
 		return nil
 	}
-	r.execMu.Lock()
-	r.execClosed = true
-	sb := r.sandbox
-	r.sandbox = nil
-	r.execMu.Unlock()
-	var sandboxErr error
-	if sb != nil {
-		sandboxErr = sb.Close()
-	}
+	sandboxErr := r.closeExecution()
 	if r.shadow != nil {
 		r.shadow.StopRetention()
 	}
