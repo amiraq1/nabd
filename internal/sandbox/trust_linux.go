@@ -257,6 +257,13 @@ func openTrusted(path string, pol trustPolicy) (*trustedFile, error) {
 		}
 	}
 
+	// O_NONBLOCK was only to avoid blocking on a FIFO while checking the type.
+	// Clear it so the descriptor is a plain blocking file: os.NewFile then does
+	// not register it with the runtime poller and Fd() never changes its mode.
+	if err := unix.SetNonblock(dirfd, false); err != nil {
+		closeDir()
+		return nil, err
+	}
 	f := os.NewFile(uintptr(dirfd), path)
 	if f == nil {
 		closeDir()

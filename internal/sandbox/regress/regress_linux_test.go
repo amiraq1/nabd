@@ -91,13 +91,19 @@ func TestFakeBwrapOnPATH(t *testing.T) {
 		if !available || !spawned || proveErr != nil {
 			t.Fatalf("baseline did not reproduce the weakness (available=%v fake_executed=%v prove_err=%v)", available, spawned, proveErr)
 		}
-		t.Log("VULNERABLE BEHAVIOUR DETECTED: planted fake bwrap was chosen, executed, and accepted as proof")
+		t.Log("BASELINE: VULNERABLE BEHAVIOUR DETECTED (planted fake bwrap was chosen, executed, and accepted as proof)")
 	case "phase-a":
 		if spawned {
 			t.Fatal("security failure: the PATH-planted fake bwrap was executed")
 		}
+		// The fake must never have decided anything. Whatever the real system
+		// provides, a gate decision is only acceptable if the fake did not run.
 		if _, err := sandbox.Enabled(ctx, true); err != nil {
 			t.Logf("gate closed: %v", err)
 		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("security failure: the PATH-planted fake bwrap ran while the gate was evaluated")
+		}
+		t.Log("PHASE_A: FAKE BWRAP REJECTED (not selected, not executed)")
 	}
 }

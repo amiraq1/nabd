@@ -263,6 +263,18 @@ func checkFilesystem(c *collector, rep *proofproto.Report, exp proofproto.Expect
 
 	// Masks: the host placed a non-empty secret file and a non-empty directory
 	// there; inside the sandbox they must read as empty.
+	var sibling []byte
+	if exp.SiblingFile != "" {
+		sibling, _ = os.ReadFile(filepath.Join("/workspace", exp.SiblingFile))
+	}
+	rep.SiblingContent = string(sibling)
+	c.add("fs.workspace_sibling_readable", exp.SiblingContent != "" && rep.SiblingContent == exp.SiblingContent,
+		"unmasked sibling content %q", rep.SiblingContent)
+
+	var mst unix.Stat_t
+	if err := unix.Lstat(filepath.Join("/workspace", exp.MaskedFile), &mst); err == nil {
+		rep.MaskedIsDevNull = mst.Mode&unix.S_IFMT == unix.S_IFCHR && unix.Major(uint64(mst.Rdev)) == 1 && unix.Minor(uint64(mst.Rdev)) == 3
+	}
 	size := int64(-1)
 	f, openErr := os.Open(filepath.Join("/workspace", exp.MaskedFile))
 	if openErr == nil {
@@ -273,7 +285,7 @@ func checkFilesystem(c *collector, rep *proofproto.Report, exp proofproto.Expect
 		rep.MaskedFileErrno = errnoName(openErr)
 	}
 	rep.MaskedFileSize = &size
-	hidden := size == 0 || (size == -1 && (rep.MaskedFileErrno == "EACCES" || rep.MaskedFileErrno == "EPERM"))
+	hidden := rep.MaskedIsDevNull && rep.SiblingContent == exp.SiblingContent && (size == 0 || (size == -1 && (rep.MaskedFileErrno == "EACCES" || rep.MaskedFileErrno == "EPERM")))
 	c.add("fs.masked_file_hidden", hidden, "masked file length %d, open errno %q", size, rep.MaskedFileErrno)
 
 	n := -1

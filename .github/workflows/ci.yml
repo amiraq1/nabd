@@ -190,6 +190,15 @@ jobs:
             TestSandboxUnavailableBackendFailsClosed \
             TestSandboxBindsHelpersByDescriptor \
             TestSandboxTargetDescriptorSurvivesCancellation \
+            TestSandboxFDLifecycleChildKeepsInheritedFD \
+            TestSandboxFDLifecycleStartFailureLeavesBackendIntact \
+            TestSandboxFDLifecycleCancelBeforeStart \
+            TestSandboxFDLifecycleCancellationDuringStart \
+            TestSandboxFDLifecycleCancellationAfterStart \
+            TestSandboxFDLifecycleUnstartedCommandsOwnNothing \
+            TestSandboxFDLifecycleCloseIsIdempotent \
+            TestSandboxFDLifecycleRepeatedRunsDoNotLeak \
+            TestSandboxWrapFDLifecycleRaceFree \
             TestSandboxOldBubblewrapRequiresSystemInstall \
             TestLinuxSandboxDoesNotLeakHostSecrets \
             TestLinuxSandboxProof; do
@@ -212,9 +221,10 @@ jobs:
           cp internal/sandbox/regress/regress_linux_test.go "$base_dir/internal/sandbox/regress/"
           ( cd "$base_dir" && NABD_REGRESSION_MODE=baseline go test ./internal/sandbox/regress -count=1 -v -run '^TestFakeBwrapOnPATH$' ) | tee "${RUNNER_TEMP}/regress-baseline.log"
           grep -qE "^--- PASS: TestFakeBwrapOnPATH " "${RUNNER_TEMP}/regress-baseline.log"
-          grep -q "VULNERABLE BEHAVIOUR DETECTED" "${RUNNER_TEMP}/regress-baseline.log"
+          grep -q "BASELINE: VULNERABLE BEHAVIOUR DETECTED" "${RUNNER_TEMP}/regress-baseline.log"
           NABD_REGRESSION_MODE=phase-a go test ./internal/sandbox/regress -count=1 -v -run '^TestFakeBwrapOnPATH$' | tee "${RUNNER_TEMP}/regress-phase-a.log"
           grep -qE "^--- PASS: TestFakeBwrapOnPATH " "${RUNNER_TEMP}/regress-phase-a.log"
+          grep -q "PHASE_A: FAKE BWRAP REJECTED" "${RUNNER_TEMP}/regress-phase-a.log"
           if grep -qE "^[[:space:]]*--- SKIP" "${RUNNER_TEMP}/regress-baseline.log" "${RUNNER_TEMP}/regress-phase-a.log"; then exit 1; fi
           git worktree remove --force "$base_dir"
 
@@ -320,7 +330,10 @@ jobs:
         with:
           name: govulncheck-${{ matrix.arch }}
           path: ${{ runner.temp }}/govulncheck-${{ matrix.arch }}
-          if-no-files-found: error
+          # Missing files mean the scan step never ran (an earlier step failed).
+          # That is reported as NOT RUN by the failing step itself; a missing
+          # artifact must not add a second, misleading failure.
+          if-no-files-found: warn
           retention-days: 30
 
       - name: staticcheck

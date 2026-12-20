@@ -28,6 +28,9 @@ func testExpectation(mode string) proofproto.Expectation {
 		EnvKeys:     []string{"HOME"},
 		MaskedFile:  ".env",
 		MaskedDir:   ".git",
+
+		SiblingFile:    "visible.txt",
+		SiblingContent: "visible-0123456789abcdef",
 	}
 }
 
@@ -51,6 +54,8 @@ func goodReport(exp proofproto.Expectation) proofproto.Report {
 		Interfaces:       []proofproto.Iface{{Name: "lo", Loopback: true, Addrs: []string{"127.0.0.1"}}},
 		CanaryErrno:      "ENOENT",
 		MaskedFileSize:   &zero64,
+		MaskedIsDevNull:  true,
+		SiblingContent:   exp.SiblingContent,
 		MaskedDirEntries: &zero,
 	}
 	for _, name := range proofproto.RequiredChecks(exp.Mode) {
@@ -257,6 +262,24 @@ func TestSandboxFailsClosedWhenProofIsIncomplete(t *testing.T) {
 		wantRejected(t, exp, encodeReport(t, rep), "masked")
 		rep.MaskedFileErrno = ""
 		wantRejected(t, exp, encodeReport(t, rep), "masked")
+	})
+	t.Run("mask refusal without the workspace positive control", func(t *testing.T) {
+		rep := goodReport(exp)
+		n := int64(-1)
+		rep.MaskedFileSize = &n
+		rep.MaskedFileErrno = "EACCES"
+		rep.SiblingContent = ""
+		wantRejected(t, exp, encodeReport(t, rep), "positive control")
+		rep.SiblingContent = "something else"
+		wantRejected(t, exp, encodeReport(t, rep), "positive control")
+	})
+	t.Run("masked path is not the dev-null bind", func(t *testing.T) {
+		rep := goodReport(exp)
+		n := int64(-1)
+		rep.MaskedFileSize = &n
+		rep.MaskedFileErrno = "EACCES" // e.g. a permission problem on the parent directory
+		rep.MaskedIsDevNull = false
+		wantRejected(t, exp, encodeReport(t, rep), "dev/null")
 	})
 	t.Run("masked file not empty", func(t *testing.T) {
 		rep := goodReport(exp)

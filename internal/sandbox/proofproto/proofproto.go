@@ -45,6 +45,11 @@ type Expectation struct {
 	EnvKeys     []string          `json:"env_keys"`
 	MaskedFile  string            `json:"masked_file"`
 	MaskedDir   string            `json:"masked_dir"`
+	// SiblingFile is an unmasked file the host placed next to the masked one.
+	// Reading it proves /workspace itself is reachable, so a refusal on the
+	// masked path is attributable to the mask and not to a general failure.
+	SiblingFile    string `json:"sibling_file"`
+	SiblingContent string `json:"sibling_content"`
 }
 
 // Limit is one observed rlimit pair.
@@ -80,6 +85,8 @@ type Report struct {
 	CanaryErrno      string            `json:"canary_errno"`
 	MaskedFileSize   *int64            `json:"masked_file_size"`
 	MaskedFileErrno  string            `json:"masked_file_errno"`
+	MaskedIsDevNull  bool              `json:"masked_is_dev_null"`
+	SiblingContent   string            `json:"sibling_content"`
 	MaskedDirEntries *int              `json:"masked_dir_entries"`
 	Checks           []Check           `json:"checks"`
 }
@@ -91,7 +98,7 @@ func RequiredChecks(mode string) []string {
 		"net.dial_blocked", "net.loopback_only",
 		"fs.etc_hidden", "fs.sensitive_hidden", "fs.canary_hidden",
 		"fs.root_readonly", "fs.nabd_readonly", "fs.tmp_writable",
-		"fs.masked_file_hidden", "fs.masked_dir_hidden",
+		"fs.masked_file_hidden", "fs.masked_dir_hidden", "fs.workspace_sibling_readable",
 		"rlimit.as", "rlimit.nproc", "rlimit.core",
 		"proc.fds_clean", "env.exact",
 	}
@@ -232,6 +239,16 @@ func Verify(exp Expectation, raw []byte) error {
 	}
 
 	// Masks.
+	// Positive control: the unmasked sibling must be readable with the exact
+	// content the host wrote, otherwise a refusal on the masked path could be a
+	// general access failure rather than the mask.
+	if exp.SiblingContent == "" || rep.SiblingContent != exp.SiblingContent {
+		return fmt.Errorf("workspace positive control failed: the unmasked sibling file was not readable, so the mask result is not attributable")
+	}
+	// The masked path must be the /dev/null bind itself (character device 1:3).
+	if !rep.MaskedIsDevNull {
+		return fmt.Errorf("masked workspace file is not the /dev/null bind")
+	}
 	// A bind of /dev/null is mounted nodev, so opening it may be refused
 	// (EACCES). Either way the host file content must be unreachable: it reads
 	// as empty, or it cannot be opened at all.

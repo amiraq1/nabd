@@ -303,6 +303,10 @@ func (b *linuxBackend) targetFile(abs string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("sandbox target must be an executable regular file")
 	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
 	tf := &trustedFile{f: os.NewFile(uintptr(fd), canon), path: canon, id: idFromStat(&st)}
 	b.targets[canon] = tf
 	return tf.f, nil
@@ -475,7 +479,11 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 		return fmt.Errorf("host canary positive control failed: %v", err)
 	}
 	// Workspace masks the probe must find hidden.
-	const maskedFile, maskedDir = ".env", ".git"
+	const maskedFile, maskedDir, siblingFile = ".env", ".git", "visible.txt"
+	siblingContent := "visible-" + nonce
+	if err := os.WriteFile(filepath.Join(workspace, siblingFile), []byte(siblingContent), 0o600); err != nil {
+		return err
+	}
 	envSecret := "host-secret-" + canarySecret
 	if err := os.WriteFile(filepath.Join(workspace, maskedFile), []byte(envSecret), 0o600); err != nil {
 		return err
@@ -534,6 +542,9 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 		EnvKeys:    []string{"HOME", "PWD"},
 		MaskedFile: maskedFile,
 		MaskedDir:  maskedDir,
+
+		SiblingFile:    siblingFile,
+		SiblingContent: siblingContent,
 	}
 	arg, err := exp.Marshal()
 	if err != nil {
