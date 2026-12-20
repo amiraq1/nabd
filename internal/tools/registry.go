@@ -79,8 +79,29 @@ type Registry struct {
 	reaConfig               *REAConfig
 	webConfig               *WebConfig
 	browse                  *browser.Manager
-	sandbox                 sandbox.Backend
 	allowUnsandboxedForTest bool
+
+	// execMu guards sandbox and execClosed. The Registry is the single owner of
+	// the backend in sandbox: it is released exactly once, when it is replaced
+	// by EnableExecution, dropped after a failed re-proof, or released by
+	// Close. Tools read it through currentSandbox and never cache it beyond one
+	// call. Releasing a backend never invalidates a sandbox.Command that was
+	// already created (each owns private descriptor duplicates), so no
+	// operation has to be waited for: an in-flight call either runs with the
+	// descriptors it already holds or fails closed with sandbox.ErrUnavailable.
+	execMu     sync.RWMutex
+	sandbox    sandbox.Backend
+	execClosed bool
+}
+
+// sandboxEnabled is the proof gate. It is a variable only so that lifecycle
+// tests can supply controlled backends; production code never reassigns it.
+var sandboxEnabled = sandbox.Enabled
+
+func (r *Registry) currentSandbox() sandbox.Backend {
+	r.execMu.RLock()
+	defer r.execMu.RUnlock()
+	return r.sandbox
 }
 
 type pendingApproval struct {
@@ -224,11 +245,37 @@ func (r *Registry) EnableExecution(ctx context.Context) error {
 	if r.mcpConfig == nil {
 		return fmt.Errorf("%w: no user-configured MCP servers", sandbox.ErrUnavailable)
 	}
-	b, err := sandbox.Enabled(ctx, os.Getenv("NABD_EXEC_SANDBOX") == "1")
+	r.execMu.RLock()
+	closed := r.execClosed
+	r.execMu.RUnlock()
+	if closed {
+		return fmt.Errorf("%w: registry is closed", sandbox.ErrUnavailable)
+	}
+	// The proof runs without holding execMu: it takes seconds.
+	b, err := sandboxEnabled(ctx, os.Getenv("NABD_EXEC_SANDBOX") == "1")
+	r.execMu.Lock()
+	if r.execClosed {
+		r.execMu.Unlock()
+		if b != nil {
+			_ = b.Close()
+		}
+		return fmt.Errorf("%w: registry is closed", sandbox.ErrUnavailable)
+	}
+	old := r.sandbox
+	if err != nil {
+		// A failed (re-)proof closes the gate: any previously proven backend is
+		// dropped rather than kept on stale evidence.
+		r.sandbox = nil
+	} else {
+		r.sandbox = b
+	}
+	r.execMu.Unlock()
+	if old != nil && old != b {
+		_ = old.Close()
+	}
 	if err != nil {
 		return err
 	}
-	r.sandbox = b
 	_ = r.logEvent(audit.Event{
 		Event:  "configured",
 		Tool:   "sandbox",
@@ -248,6 +295,15 @@ func (r *Registry) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.execMu.Lock()
+	r.execClosed = true
+	sb := r.sandbox
+	r.sandbox = nil
+	r.execMu.Unlock()
+	var sandboxErr error
+	if sb != nil {
+		sandboxErr = sb.Close()
+	}
 	if r.shadow != nil {
 		r.shadow.StopRetention()
 	}
@@ -257,11 +313,11 @@ func (r *Registry) Close() error {
 		r.browse = nil
 	}
 	if r.root == nil {
-		return browseErr
+		return errors.Join(browseErr, sandboxErr)
 	}
 	err := r.root.Close()
 	r.root = nil
-	return errors.Join(err, browseErr)
+	return errors.Join(err, browseErr, sandboxErr)
 }
 
 // OpenAITools returns tool definitions sorted alphabetically to preserve KV-cache.
@@ -2046,14 +2102,15 @@ func (r *Registry) registerOtherTools() {
 			if p.Command == "" || p.Tool == "" {
 				return "", fmt.Errorf("command and tool are required")
 			}
-			if r.sandbox == nil {
+			b := r.currentSandbox()
+			if b == nil {
 				return "", fmt.Errorf("mcp_call is disabled: no proven execution sandbox is active")
 			}
 			server, err := r.mcpConfig.Resolve(p.Command, "")
 			if err != nil {
 				return "", err
 			}
-			return callExternalMCPServer(ctx, r.workDir, r.sandbox, server, p.Tool, p.Arguments)
+			return callExternalMCPServer(ctx, r.workDir, b, server, p.Tool, p.Arguments)
 		},
 	}
 }
@@ -2093,7 +2150,7 @@ func (r *Registry) validatePkgPattern(pattern string) (string, error) {
 // runGoVerify executes go test with a hard timeout and a structured summary.
 // Test failures are normal results, not tool errors.
 func (r *Registry) runGoVerify(ctx context.Context, pkg string, timeout time.Duration) (string, error) {
-	if r.sandbox == nil && !r.allowUnsandboxedForTest {
+	if r.currentSandbox() == nil && !r.allowUnsandboxedForTest {
 		return "", fmt.Errorf("go_verify is disabled: no proven execution sandbox is active")
 	}
 	tCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -2104,10 +2161,13 @@ func (r *Registry) runGoVerify(ctx context.Context, pkg string, timeout time.Dur
 		return "", err
 	}
 
+	defer cmd.close()
+
 	out := newBoundedOutput(maxVerifyOutputBytes)
-	cmd.Stdout = out
-	cmd.Stderr = out
-	err = cmd.Run()
+	if err := cmd.setOutput(out); err != nil {
+		return "", err
+	}
+	err = cmd.run()
 
 	status := "PASS"
 	if err != nil {
@@ -2129,8 +2189,32 @@ func (r *Registry) runGoVerify(ctx context.Context, pkg string, timeout time.Dur
 // fails closed unless allowUnsandboxedForTest is enabled by internal unit
 // tests; with a proven sandbox, the Go toolchain is bound read-only and project
 // code runs in an isolated namespace with a writable tmpfs cache.
-func (r *Registry) goVerifyCommand(ctx context.Context, pkg string) (*exec.Cmd, error) {
-	if r.sandbox == nil && !r.allowUnsandboxedForTest {
+// verifyCmd is a go_verify process: sandboxed in production, a plain process
+// only for internal unit tests with allowUnsandboxedForTest. close releases a
+// command that was never run and is harmless afterwards.
+type verifyCmd interface {
+	setOutput(io.Writer) error
+	run() error
+	close() error
+}
+
+type rawVerifyCmd struct{ cmd *exec.Cmd }
+
+func (c rawVerifyCmd) setOutput(w io.Writer) error { c.cmd.Stdout, c.cmd.Stderr = w, w; return nil }
+func (c rawVerifyCmd) run() error                  { return c.cmd.Run() }
+func (c rawVerifyCmd) close() error                { return nil }
+
+type sandboxVerifyCmd struct{ cmd *sandbox.Command }
+
+func (c sandboxVerifyCmd) setOutput(w io.Writer) error {
+	return errors.Join(c.cmd.SetStdout(w), c.cmd.SetStderr(w))
+}
+func (c sandboxVerifyCmd) run() error   { return c.cmd.Run() }
+func (c sandboxVerifyCmd) close() error { return c.cmd.Close() }
+
+func (r *Registry) goVerifyCommand(ctx context.Context, pkg string) (verifyCmd, error) {
+	sb := r.currentSandbox()
+	if sb == nil && !r.allowUnsandboxedForTest {
 		return nil, fmt.Errorf("go_verify is disabled: no proven execution sandbox is active")
 	}
 	goTool, err := exec.LookPath("go")
@@ -2141,13 +2225,13 @@ func (r *Registry) goVerifyCommand(ctx context.Context, pkg string) (*exec.Cmd, 
 		goTool = resolved
 	}
 	env := buildVerifyEnv()
-	if r.sandbox == nil {
+	if sb == nil {
 		cmd := exec.CommandContext(ctx, goTool, "test", "-p", "2", "-vet=all", pkg)
 		cmd.Dir = r.workDir
 		cmd.Env = env
 		cmd.WaitDelay = 2 * time.Second
 		configureProcessTree(cmd)
-		return cmd, nil
+		return rawVerifyCmd{cmd}, nil
 	}
 	gorootCmd := exec.CommandContext(ctx, goTool, "env", "GOROOT")
 	gorootCmd.Env = env
@@ -2193,12 +2277,15 @@ func (r *Registry) goVerifyCommand(ctx context.Context, pkg string) (*exec.Cmd, 
 		MemoryLimitBytes:   sandbox.DefaultMemoryLimit(),
 		ProcessLimit:       64,
 	}
-	cmd, err := r.sandbox.Wrap(ctx, profile, goTool, "test", "-p", "2", "-vet=all", pkg)
+	cmd, err := sb.Wrap(ctx, profile, goTool, "test", "-p", "2", "-vet=all", pkg)
 	if err != nil {
 		return nil, err
 	}
-	configureProcessTree(cmd)
-	return cmd, nil
+	if err := cmd.KillProcessGroupOnCancel(); err != nil {
+		_ = cmd.Close()
+		return nil, err
+	}
+	return sandboxVerifyCmd{cmd}, nil
 }
 
 // appendUniquePaths appends only paths that are not already bound, so

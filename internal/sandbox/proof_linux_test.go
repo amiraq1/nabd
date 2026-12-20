@@ -111,14 +111,14 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(cmd.Args, "\x00")
+	joined := strings.Join(cmd.cmd.Args, "\x00")
 	for _, flag := range []string{
 		"--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc",
 		"--unshare-uts", "--new-session", "--die-with-parent", "--clearenv",
 		"--ro-bind", "--tmpfs", "--chdir", "--setenv",
 	} {
 		if !strings.Contains(joined, flag) {
-			t.Errorf("missing sandbox flag %q in %v", flag, cmd.Args)
+			t.Errorf("missing sandbox flag %q in %v", flag, cmd.cmd.Args)
 		}
 	}
 	if !strings.Contains(joined, "--ro-bind\x00"+dir+"\x00/workspace") {
@@ -130,10 +130,10 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if strings.Contains(joined, "NABD_API_KEY") {
 		t.Errorf("parent secrets leaked into sandbox arguments")
 	}
-	if cmd.Env == nil {
+	if cmd.cmd.Env == nil {
 		t.Fatal("expected explicit cmd.Env on bwrap command, got nil (inherits parent environment)")
 	}
-	for _, entry := range cmd.Env {
+	for _, entry := range cmd.cmd.Env {
 		if strings.HasPrefix(entry, "NABD_API_KEY=") ||
 			strings.HasPrefix(entry, "NABD_AUDIT_ANCHOR=") ||
 			strings.HasPrefix(entry, "NABD_FIRECRAWL_API_KEY=") {
@@ -145,7 +145,7 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(cmd.Args, "\x00"), "--bind\x00"+dir+"\x00/workspace") {
+	if !strings.Contains(strings.Join(cmd.cmd.Args, "\x00"), "--bind\x00"+dir+"\x00/workspace") {
 		t.Errorf("writable workspace bind missing")
 	}
 }

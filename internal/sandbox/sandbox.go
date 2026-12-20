@@ -12,9 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -86,8 +84,12 @@ type Profile struct {
 type Backend interface {
 	Name() string
 	Available() bool
-	Wrap(ctx context.Context, p Profile, executable string, args ...string) (*exec.Cmd, error)
+	// Wrap prepares a sandboxed command. The caller must Start it or Close it.
+	Wrap(ctx context.Context, p Profile, executable string, args ...string) (*Command, error)
 	Prove(ctx context.Context) error
+	// Close releases the backend. Later Wrap and Prove calls fail closed;
+	// Commands already returned keep working. Close is idempotent.
+	Close() error
 }
 
 // Current returns the platform backend. It may be unavailable; callers must
@@ -124,8 +126,8 @@ func Enabled(ctx context.Context, optIn bool) (Backend, error) {
 
 // releaseBackend closes the descriptors a rejected backend holds.
 func releaseBackend(b Backend) {
-	if c, ok := b.(io.Closer); ok {
-		_ = c.Close()
+	if b != nil {
+		_ = b.Close()
 	}
 }
 

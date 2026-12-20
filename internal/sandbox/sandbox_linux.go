@@ -79,8 +79,6 @@ type linuxBackend struct {
 	resolveErr error
 	closed     bool
 	helpers    map[string]*trustedFile // verified helper binaries, keyed by canonical path
-	targets    map[string]*trustedFile // descriptors of sandbox targets (not policy-verified)
-	retired    []*trustedFile          // superseded target descriptors, closed by Close
 
 	bindFDOnce sync.Once
 	bindFD     bool
@@ -89,21 +87,30 @@ type linuxBackend struct {
 func current() Backend { return newLinuxBackend(productionConfig()) }
 
 func newLinuxBackend(cfg backendConfig) *linuxBackend {
-	b := &linuxBackend{cfg: cfg, helpers: map[string]*trustedFile{}, targets: map[string]*trustedFile{}}
+	b := &linuxBackend{cfg: cfg, helpers: map[string]*trustedFile{}}
 	b.exe, b.resolveErr = resolveBwrap(cfg.getenv, cfg.candidates, cfg.bwrapPolicy)
 	return b
 }
 
 func (b *linuxBackend) Name() string { return "linux-user-namespace+bubblewrap" }
 
-// Close releases the verified descriptor. The backend is unavailable
-// afterwards.
+// Close releases the backend's own descriptors (bubblewrap and helpers) and
+// makes the backend unavailable: later Wrap and Prove calls fail closed.
+// Commands already returned by Wrap are unaffected, because each owns private
+// duplicates of the descriptors it needs. Close is idempotent.
+//
+// Every access to a backend-owned *os.File happens under b.mu after checking
+// b.closed, and Close holds b.mu exclusively, so no descriptor is closed while
+// it is being duplicated or checked.
 func (b *linuxBackend) Close() error {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
 	b.closed = true
 	err := b.exe.close()
 	b.exe = nil
@@ -111,14 +118,6 @@ func (b *linuxBackend) Close() error {
 		_ = h.close()
 		delete(b.helpers, k)
 	}
-	for k, h := range b.targets {
-		_ = h.close()
-		delete(b.targets, k)
-	}
-	for _, h := range b.retired {
-		_ = h.close()
-	}
-	b.retired = nil
 	return err
 }
 
@@ -154,27 +153,88 @@ func (b *linuxBackend) unavailable() error {
 	return ErrUnavailable
 }
 
-// bwrapCommand builds the Bubblewrap command bound to the verified descriptor.
-// It never uses a path for execution. A held-descriptor integrity check and a
-// path-replacement check run first: if the installed file changed after the
-// proof, execution is refused until the agent is restarted and re-proves.
-func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string, extra ...*os.File) (*exec.Cmd, error) {
+// bwrapCommand builds a Command bound to the verified bubblewrap descriptor.
+// It never uses a path for execution. shared are backend-owned descriptors
+// (helpers) and are duplicated; own are descriptors already owned by the
+// caller (a per-call target) and are handed to the Command, which closes
+// them. On error every descriptor in own is closed here.
+//
+// A held-descriptor integrity check and a path-replacement check run first:
+// if the installed file changed after the proof, execution is refused until
+// the agent is restarted and re-proves.
+func (b *linuxBackend) bwrapCommand(ctx context.Context, args []string, shared []*trustedFile, own ...*os.File) (*Command, error) {
+	closeOwn := func() {
+		for _, f := range own {
+			_ = f.Close()
+		}
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.exe == nil || b.closed {
+		closeOwn()
 		return nil, b.unavailableLocked()
 	}
 	// Path replacement is reported first: replacing a file by rename also
 	// changes the old inode's ctime, which would otherwise mask the cause.
 	if err := b.exe.pathStillBound(); err != nil {
+		closeOwn()
 		return nil, err
 	}
 	if err := b.exe.stillSame(); err != nil {
+		closeOwn()
 		return nil, err
 	}
-	return b.fdCommandLocked(ctx, args, extra...), nil
+	cmd, err := b.newBwrapCommandLocked(ctx, args, shared, own)
+	if err != nil {
+		closeOwn()
+		return nil, err
+	}
+	return cmd, nil
 }
 
+// dupFile returns an independent descriptor for the same open file
+// description, so the verified object identity is preserved while the two
+// copies can be closed independently.
+func dupFile(f *os.File) (*os.File, error) {
+	nfd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("duplicate verified descriptor: %w", err)
+	}
+	return os.NewFile(uintptr(nfd), f.Name()), nil
+}
+
+// newBwrapCommandLocked assembles the command. Callers hold b.mu (read) and
+// have checked that the backend is open. Descriptor numbers in the child: 3 is
+// bwrap, then shared in order, then own in order. Ownership of own passes to
+// the Command only on success.
+func (b *linuxBackend) newBwrapCommandLocked(ctx context.Context, args []string, shared []*trustedFile, own []*os.File) (*Command, error) {
+	var dups []*os.File
+	fail := func(err error) (*Command, error) {
+		for _, f := range dups {
+			_ = f.Close()
+		}
+		return nil, err
+	}
+	exe, err := dupFile(b.exe.f)
+	if err != nil {
+		return fail(err)
+	}
+	dups = append(dups, exe)
+	for _, s := range shared {
+		d, err := dupFile(s.f)
+		if err != nil {
+			return fail(err)
+		}
+		dups = append(dups, d)
+	}
+	files := append(append([]*os.File{}, dups...), own...)
+	cmd := exec.CommandContext(ctx, bwrapExecPath, args...)
+	cmd.Args[0] = "bwrap"
+	cmd.ExtraFiles = files
+	cmd.Env = bwrapHostEnv()
+	cmd.WaitDelay = 2 * time.Second
+	return newCommand(cmd, files), nil
+}
 func (b *linuxBackend) unavailableLocked() error {
 	switch {
 	case b.closed:
@@ -183,18 +243,6 @@ func (b *linuxBackend) unavailableLocked() error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, b.resolveErr)
 	}
 	return ErrUnavailable
-}
-
-// fdCommandLocked executes the open descriptor. Callers hold b.mu.
-func (b *linuxBackend) fdCommandLocked(ctx context.Context, args []string, extra ...*os.File) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, bwrapExecPath, args...)
-	cmd.Args[0] = "bwrap"
-	// The same *os.File is shared by all commands: os/exec duplicates it into
-	// the child and never closes ExtraFiles, so no descriptor accumulates.
-	cmd.ExtraFiles = append([]*os.File{b.exe.f}, extra...)
-	cmd.Env = bwrapHostEnv()
-	cmd.WaitDelay = 2 * time.Second
-	return cmd
 }
 
 // helperFile verifies a helper binary and returns it, held open for the life
@@ -260,7 +308,7 @@ func (b *linuxBackend) supportsBindFD() bool {
 	b.bindFDOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd, err := b.bwrapCommand(ctx, []string{"--help"})
+		cmd, err := b.bwrapCommand(ctx, []string{"--help"}, nil)
 		if err != nil {
 			return
 		}
@@ -270,29 +318,15 @@ func (b *linuxBackend) supportsBindFD() bool {
 	return b.bindFD
 }
 
-// targetFile returns a held descriptor for an arbitrary sandbox target. The
-// file is opened without following a final symlink and checked on the
-// descriptor. Descriptors are cached per canonical path and released by Close:
-// closing a descriptor while another goroutine is still starting a command
-// that uses it would race, so nothing is closed earlier. A target whose
-// content or path binding changed gets a fresh descriptor; the superseded one
-// stays open (retired) until Close.
-func (b *linuxBackend) targetFile(abs string) (*os.File, error) {
+// openTarget opens an arbitrary sandbox target for one command, without
+// following a final symlink, and checks the opened descriptor. The caller owns
+// the returned file. Targets are not cached: each Command owns the descriptor
+// it binds, so replacing a target path can never make descriptors accumulate
+// in the backend.
+func openTarget(abs string) (*os.File, error) {
 	canon, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return nil, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return nil, b.unavailableLocked()
-	}
-	if tf, ok := b.targets[canon]; ok {
-		if tf.pathStillBound() == nil && tf.stillSame() == nil {
-			return tf.f, nil
-		}
-		b.retired = append(b.retired, tf)
-		delete(b.targets, canon)
 	}
 	fd, err := unix.Open(canon, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -307,12 +341,9 @@ func (b *linuxBackend) targetFile(abs string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	tf := &trustedFile{f: os.NewFile(uintptr(fd), canon), path: canon, id: idFromStat(&st)}
-	b.targets[canon] = tf
-	return tf.f, nil
+	return os.NewFile(uintptr(fd), canon), nil
 }
-
-func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, args ...string) (*exec.Cmd, error) {
+func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, args ...string) (*Command, error) {
 	if b == nil || !b.Available() {
 		return nil, b.unavailable()
 	}
@@ -344,28 +375,21 @@ func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, a
 // exactly the files that were verified and never re-resolves a path. Without
 // it, path binds are used only when the limiter (and a verified target) sit in
 // a root-owned install; otherwise the backend refuses.
-func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile, abs string, args []string) (*exec.Cmd, error) {
+func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile, abs string, args []string) (*Command, error) {
 	if err := validateWorkspaceMasksNoFollow(p.WorkDir, p.MaskedDirs, p.MaskedFiles); err != nil {
 		return nil, err
 	}
 	if b.supportsBindFD() {
-		var targetFile *os.File
-		if tgt == nil {
-			f, err := b.targetFile(abs)
-			if err != nil {
-				return nil, err
-			}
-			targetFile = f
-		} else {
-			targetFile = tgt.f
-		}
 		// Descriptor numbers in the child: 3 is bwrap, 4 the limiter, 5 the target.
 		bwrapArgs := buildBwrapArgsBinds(p, fileBind{fd: 4}, fileBind{fd: 5}, args...)
-		cmd, err := b.bwrapCommand(ctx, bwrapArgs, lf.f, targetFile)
+		if tgt != nil {
+			return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf, tgt})
+		}
+		target, err := openTarget(abs)
 		if err != nil {
 			return nil, err
 		}
-		return cmd, nil
+		return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf}, target)
 	}
 	if !lf.systemOwned {
 		return nil, fmt.Errorf("%w: bubblewrap does not support --ro-bind-fd and helper %s is not in a root-owned install; refusing a path-based bind",
@@ -379,7 +403,7 @@ func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile
 		targetPath = tgt.path
 	}
 	bwrapArgs := buildBwrapArgsBinds(p, fileBind{path: lf.path}, fileBind{path: targetPath}, args...)
-	return b.bwrapCommand(ctx, bwrapArgs)
+	return b.bwrapCommand(ctx, bwrapArgs, nil)
 }
 
 // limitedBuffer collects at most max bytes and fails the write beyond that, so
@@ -567,7 +591,10 @@ func (b *linuxBackend) proveMode(ctx context.Context, mode string) error {
 	}
 	stdout := &limitedBuffer{max: proofproto.MaxReportSize()}
 	stderr := &limitedBuffer{max: 16 << 10}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	defer cmd.Close()
+	if err := errors.Join(cmd.SetStdout(stdout), cmd.SetStderr(stderr)); err != nil {
+		return err
+	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("probe did not complete: %v: %s", err, strings.TrimSpace(stderr.buf.String()))
 	}

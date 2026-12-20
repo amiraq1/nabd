@@ -352,11 +352,11 @@ func TestSandboxExecUsesVerifiedFileDescriptor(t *testing.T) {
 	b.mu.RLock()
 	cmd := b.fdCommandLocked(context.Background(), nil)
 	b.mu.RUnlock()
-	if cmd.Path != bwrapExecPath {
-		t.Fatalf("security failure: command executes %q, not the verified descriptor", cmd.Path)
+	if cmd.cmd.Path != bwrapExecPath {
+		t.Fatalf("security failure: command executes %q, not the verified descriptor", cmd.cmd.Path)
 	}
-	if cmd.Args[0] != "bwrap" || len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0] != b.exe.f {
-		t.Fatalf("command is not bound to the held descriptor: %v", cmd.Args)
+	if cmd.cmd.Args[0] != "bwrap" || len(cmd.cmd.ExtraFiles) != 1 || !sameOpenFile(t, cmd.cmd.ExtraFiles[0], b.exe.f) {
+		t.Fatalf("command is not bound to the held descriptor: %v", cmd.cmd.Args)
 	}
 	out, err := cmd.Output()
 	if err != nil {
@@ -375,13 +375,13 @@ func TestSandboxRejectsReplacedBwrapPath(t *testing.T) {
 	if !b.Available() {
 		t.Fatalf("test setup: backend unavailable: %s", b.UnavailableReason())
 	}
-	if _, err := b.bwrapCommand(context.Background(), nil); err != nil {
+	if _, err := b.bwrapCommand(context.Background(), nil, nil); err != nil {
 		t.Fatalf("positive control: unchanged bwrap must be usable: %v", err)
 	}
 	if err := os.Rename(repl, orig); err != nil {
 		t.Fatalf("test setup: %v", err)
 	}
-	if _, err := b.bwrapCommand(context.Background(), nil); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "replaced") {
+	if _, err := b.bwrapCommand(context.Background(), nil, nil); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "replaced") {
 		t.Fatalf("security failure: a replaced bwrap path was not rejected: %v", err)
 	}
 	// Wrap must refuse as well.
@@ -443,7 +443,7 @@ func TestSandboxClosesHandlesOnSuccessFailureAndCancel(t *testing.T) {
 	if b.Available() {
 		t.Fatal("a closed backend must be unavailable")
 	}
-	if _, err := b.bwrapCommand(context.Background(), nil); !errors.Is(err, ErrUnavailable) {
+	if _, err := b.bwrapCommand(context.Background(), nil, nil); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("closed backend error = %v, want ErrUnavailable", err)
 	}
 	if got := openFDCount(t); got > before {
@@ -700,11 +700,12 @@ func TestSandboxDoesNotLeakHostSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("test setup: %v", err)
 	}
-	all := strings.Join(append(append([]string{}, cmd.Env...), cmd.Args...), "\x00")
+	all := strings.Join(append(append([]string{}, cmd.cmd.Env...), cmd.cmd.Args...), "\x00")
 	if strings.Contains(all, marker) || strings.Contains(all, "NABD_SECRET_MARKER") {
 		t.Fatalf("security failure: host secret reached the bwrap command: %q", all)
 	}
-	if cmd.Env == nil {
+	defer cmd.Close()
+	if cmd.cmd.Env == nil {
 		t.Fatal("security failure: nil Env would inherit the whole host environment")
 	}
 }
@@ -743,23 +744,24 @@ func TestSandboxBindsHelpersByDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(cmd.Args, "\x00")
+	defer cmd.Close()
+	joined := strings.Join(cmd.cmd.Args, "\x00")
 	for _, want := range []string{"--ro-bind-fd\x004\x00/nabd/limiter", "--ro-bind-fd\x005\x00/nabd/target"} {
 		if !strings.Contains(joined, want) {
-			t.Fatalf("missing %q in %q", want, cmd.Args)
+			t.Fatalf("missing %q in %q", want, cmd.cmd.Args)
 		}
 	}
 	if strings.Contains(joined, limiter) || strings.Contains(joined, probe) {
-		t.Fatalf("security failure: helper paths are still passed to bwrap: %q", cmd.Args)
+		t.Fatalf("security failure: helper paths are still passed to bwrap: %q", cmd.cmd.Args)
 	}
-	if len(cmd.ExtraFiles) != 3 {
-		t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target", len(cmd.ExtraFiles))
+	if len(cmd.cmd.ExtraFiles) != 3 {
+		t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target", len(cmd.cmd.ExtraFiles))
 	}
 	lf, err := os.Stat(limiter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := cmd.ExtraFiles[1].Stat()
+	got, err := cmd.cmd.ExtraFiles[1].Stat()
 	if err != nil || !os.SameFile(lf, got) {
 		t.Fatalf("descriptor 4 is not the verified limiter: %v", err)
 	}

@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$(go test ./internal/sandbox/... ./internal/tools/... -count=1 -v \
-            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestGoVerifyFailsClosedForMissingAndUntrustedBwrap|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
+            -run 'TestLinuxSandbox|TestGoVerifySandbox|TestGoVerifyFailsClosedWhenBubblewrapDisappears|TestGoVerifyFailsClosedForMissingAndUntrustedBwrap|TestRegistryCloseDoesNotBreakInflightSandboxCommand|TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::isolation tests were skipped; bwrap or user namespaces are missing"
@@ -130,6 +130,7 @@ jobs:
             TestGoVerifySandboxCancellationKillsTheWholeTree \
             TestGoVerifyFailsClosedWhenBubblewrapDisappears \
             TestGoVerifyFailsClosedForMissingAndUntrustedBwrap \
+            TestRegistryCloseDoesNotBreakInflightSandboxCommand \
             TestLinuxSandboxProof; do
             if ! grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out"; then
               echo "::error::required isolation test did not pass: ${name}"
@@ -162,7 +163,7 @@ jobs:
       - name: prove trusted bwrap chain and behavioural attestation (fails on skip)
         run: |
           set -euo pipefail
-          out="$(go test ./internal/sandbox/... -count=1 -v -run '^(TestSandbox|TestLinuxSandbox)' 2>&1)" || { echo "$out"; exit 1; }
+          out="$(go test ./internal/sandbox/... -count=1 -v -run '^(TestSandbox|TestLinuxSandbox|TestBackendClose)' 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
             echo "::error::a Phase A trust or proof test was skipped"
@@ -195,7 +196,16 @@ jobs:
             TestSandboxFDLifecycleCancelBeforeStart \
             TestSandboxFDLifecycleCancellationDuringStart \
             TestSandboxFDLifecycleCancellationAfterStart \
-            TestSandboxFDLifecycleUnstartedCommandsOwnNothing \
+            TestSandboxFDLifecycleAbandonedCommandsReleasedByClose \
+            TestBackendCloseRejectsNewWraps \
+            TestBackendCloseDoesNotInvalidateUnstartedCommand \
+            TestBackendCloseWhileCommandRuns \
+            TestBackendCloseConcurrentWithStart \
+            TestBackendCloseConcurrentWithWrap \
+            TestBackendCloseConcurrentWithProve \
+            TestBackendCloseIsIdempotent \
+            TestSandboxTargetReplacementWhileCommandActive \
+            TestSandboxDescriptorCountsReturnToBaseline \
             TestSandboxFDLifecycleCloseIsIdempotent \
             TestSandboxFDLifecycleRepeatedRunsDoNotLeak \
             TestSandboxWrapFDLifecycleRaceFree \
@@ -281,6 +291,9 @@ jobs:
           check ./cmd/agent TestProviderErrorAndAuditNeverContainAPIKey
           check ./internal/audit TestCheckpointRejectsRestoredOlderSnapshot
           check ./internal/audit TestCheckpointRejectsDeletedLog
+          check ./internal/tools TestRegistryCloseReleasesSandboxBackend
+          check ./internal/tools TestRegistryEnableExecutionDoesNotLeakPreviousBackend
+          check ./internal/tools TestRegistryEnableExecutionConcurrentWithClose
 
       # Bounded active fuzzing. Plain `go test` only replays seed corpora.
       # FuzzResolveSafePath needs ~30s just to gather its baseline coverage on a
