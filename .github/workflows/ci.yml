@@ -136,6 +136,60 @@ jobs:
             fi
           done
 
+      # NB-MCP-01: the MCP process lifecycle proofs must run and pass by name.
+      # `-run '^TestSandboxMCP'` selects them, and the loop below fails the job
+      # if one was skipped, renamed or filtered out.
+      - name: prove MCP process lifecycle (fails on skip)
+        run: |
+          set -euo pipefail
+          out="$(go test ./internal/tools -count=1 -v -run '^TestSandboxMCP' 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
+            echo "::error::MCP lifecycle tests were skipped"
+            exit 1
+          fi
+          for name in \
+            TestSandboxMCPInitializeCallAndClose \
+            TestSandboxMCPRejectsUnconfiguredAndReboundServers \
+            TestSandboxMCPCancellationStopsServer \
+            TestSandboxMCPStaysDisabledWithoutOptIn \
+            TestSandboxMCPNaturalExitLeavesNoProcesses \
+            TestSandboxMCPCancelMidStreamRejectsPartialResponse \
+            TestSandboxMCPOrphanChildIsKilled \
+            TestSandboxMCPOversizedResponseIsRejected \
+            TestSandboxMCPProcessPropagatesWaitError \
+            TestSandboxMCPProcessClosesPipesOnCleanup; do
+            if ! grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out"; then
+              echo "::error::required MCP test did not pass: ${name}"
+              exit 1
+            fi
+          done
+
+      # go_verify and mcp_call must stay off when no isolation backend is proven
+      # (no opt-in, no allowlist, or no backend as on Windows and Android/Termux).
+      - name: restricted tools stay disabled without a sandbox
+        run: |
+          set -euo pipefail
+          out="$(go test ./internal/tools -count=1 -v -run '^TestSandboxUnavailableKeepsRestrictedToolsDisabled$' 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -qE '^[[:space:]]*--- PASS: TestSandboxUnavailableKeepsRestrictedToolsDisabled ' <<<"$out"
+
+      # Regression tests for NB-MCP-02, NB-MEM-01 and NB-AUD-01 must pass by name.
+      - name: security regression tests (fails on skip)
+        run: |
+          set -euo pipefail
+          check() {
+            pkg="$1"; name="$2"
+            out="$(go test "$pkg" -count=1 -v -run "^${name}\$" 2>&1)" || { echo "$out"; exit 1; }
+            if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then echo "::error::${name} was skipped"; exit 1; fi
+            grep -qE "^--- PASS: ${name} " <<<"$out" || { echo "::error::${name} did not pass"; exit 1; }
+          }
+          check ./cmd/mcp-server TestMCPServerRedactsSecretsBeforeTheyReachTheClient
+          check ./cmd/agent TestProviderPayloadNeverCarriesUnapprovedToolOutput
+          check ./cmd/agent TestProviderErrorAndAuditNeverContainAPIKey
+          check ./internal/audit TestCheckpointRejectsRestoredOlderSnapshot
+          check ./internal/audit TestCheckpointRejectsDeletedLog
+
       # Bounded active fuzzing. Plain `go test` only replays seed corpora.
       # FuzzResolveSafePath needs ~30s just to gather its baseline coverage on a
       # laptop-class machine, hence the longer budget.
@@ -156,10 +210,36 @@ jobs:
       # v1.10.0 is required: the x/tools v0.29 bundled with govulncheck v1.1.4
       # panics ("unexpected expr: *ast.KeyValueExpr") building SSA for
       # GOOS=linux sources.
-      - name: govulncheck
+      # Every shipped target is scanned, with and without the dev-bypass tag, in
+      # text mode (the gate: exit 3 on any finding) and in JSON mode (the
+      # machine-readable record that is uploaded below). The JSON mode always
+      # exits 0, so it can never mask a finding the text pass reports.
+      - name: govulncheck (all targets, text gate + JSON artifacts)
         run: |
+          set -euo pipefail
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          gvc="$(go env GOPATH)/bin/govulncheck"
+          out="${RUNNER_TEMP}/govulncheck-${{ matrix.arch }}"
+          mkdir -p "$out"
+          for target in linux/amd64 linux/arm64 windows/amd64 android/arm64; do
+            for tags in "" nbrowse_dev_bypass; do
+              name="${target//\//-}-${tags:-notags}"
+              export GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0
+              tagflag=()
+              if [ -n "$tags" ]; then tagflag=(-tags "$tags"); fi
+              "$gvc" "${tagflag[@]}" -format json ./... > "$out/$name.json"
+              "$gvc" "${tagflag[@]}" -show verbose,traces ./... | tee "$out/$name.txt"
+            done
+          done
+
+      - name: upload govulncheck results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: govulncheck-${{ matrix.arch }}
+          path: ${{ runner.temp }}/govulncheck-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
 
       - name: staticcheck
         run: |
@@ -361,6 +441,25 @@ jobs:
                       TestPrivatePolicyRejectsHardLink TestPrivatePolicyRejectsReparsePointInPath \
                       TestDACLPolicyFromSDDL TestOwnerPolicyFromSDDL TestElevatedProcessCreatedFile \
                       TestDocumentedManualMigrationFixesRejectedKey TestWriteSecureFileReplacesExistingKeyAtomically; do
+            grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
+          done
+
+      # NB-FS-01: the intermediate-directory swap proof and the "restricted
+      # tools stay disabled" proof must run on Windows and must not be skipped.
+      - name: windows path-swap and sandbox-gate proofs (fail on skip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(go test ./internal/safefs ./internal/tools -count=1 -v \
+            -run '^(TestOpenFileNoFollowRejectsIntermediateSwapToJunction|TestSandboxUnavailableKeepsRestrictedToolsDisabled|TestSandboxUnsupportedPlatformIgnoresOptIn)$' 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -qE '^[[:space:]]*--- SKIP' <<<"$out"; then
+            echo "::error::a required Windows proof was skipped (junction creation failed?)"
+            exit 1
+          fi
+          for name in TestOpenFileNoFollowRejectsIntermediateSwapToJunction \
+                      TestSandboxUnavailableKeepsRestrictedToolsDisabled \
+                      TestSandboxUnsupportedPlatformIgnoresOptIn; do
             grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }
           done
 

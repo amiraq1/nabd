@@ -59,3 +59,24 @@ func CheckSaveSecrets(title, body string, tags []string) error {
 	}
 	return nil
 }
+
+// RedactionMarker replaces every credential-like match produced by
+// RedactAdvisorySecrets.
+const RedactionMarker = "[REDACTED]"
+
+// RedactAdvisorySecrets masks every credential-like match in content with
+// RedactionMarker and reports how many matches it replaced. It uses the same
+// patterns as ContainsAdvisorySecret, so the save gate and any outbound filter
+// stay on one rule set. Like those patterns it is heuristic, not a guarantee.
+func RedactAdvisorySecrets(content string) (string, int) {
+	total := 0
+	for _, pattern := range advisorySecretPatterns {
+		n := len(pattern.FindAllStringIndex(content, -1))
+		if n == 0 {
+			continue
+		}
+		total += n
+		content = pattern.ReplaceAllString(content, RedactionMarker)
+	}
+	return content, total
+}

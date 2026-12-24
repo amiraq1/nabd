@@ -21,6 +21,7 @@ var (
 	ErrPermission     = errors.New("insecure file permissions")
 	ErrNotExecutable  = errors.New("file is not executable")
 	ErrOwner          = errors.New("file owner does not match current user")
+	ErrPathChanged    = errors.New("path changed while it was being opened")
 )
 
 // OpenPolicy controls descriptor-level security checks performed when opening a

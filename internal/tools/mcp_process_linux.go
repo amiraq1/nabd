@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,6 +24,9 @@ type mcpProcess struct {
 	done       chan struct{}
 	waitErr    error
 	stopCancel func() bool
+	// pipes are the parent-side stdio ends. closeAndWait closes them so a
+	// caller that returns early cannot leak descriptors.
+	pipes []*os.File
 }
 
 // mcpProcessStderrHook is a test-only seam. Production discards child stderr
@@ -62,7 +66,7 @@ func startMCPProcessWithCmd(ctx context.Context, cmd *exec.Cmd) (*mcpProcess, *o
 	}
 	inR.Close()
 	outW.Close()
-	p := &mcpProcess{cmd: cmd, done: make(chan struct{})}
+	p := &mcpProcess{cmd: cmd, done: make(chan struct{}), pipes: []*os.File{inW, outR}}
 	p.stopCancel = context.AfterFunc(ctx, p.terminate)
 	go p.watch()
 	return p, inW, outR, nil
@@ -93,12 +97,24 @@ func (p *mcpProcess) watch() {
 	// so a stuck Wait cannot block the bounded shutdown path.
 	p.reaped = true
 	p.mu.Unlock()
-	_ = p.cmd.Wait()
+	// An ExitError is expected (the group was just killed). Anything else, such
+	// as a failed stderr copy or a lost child, is a real cleanup failure and
+	// must reach the caller instead of being reported as a clean shutdown.
+	waitErr := p.cmd.Wait()
+	var exitErr *exec.ExitError
+	if waitErr != nil && !errors.As(waitErr, &exitErr) {
+		p.mu.Lock()
+		p.waitErr = errors.Join(p.waitErr, fmt.Errorf("reaping MCP process: %w", waitErr))
+		p.mu.Unlock()
+	}
 	close(p.done)
 }
 func (p *mcpProcess) closeAndWait() error {
 	p.terminate()
 	p.stopCancel()
+	for _, f := range p.pipes {
+		_ = f.Close() // idempotent: the caller may already have closed it
+	}
 	select {
 	case <-p.done:
 		p.mu.Lock()
