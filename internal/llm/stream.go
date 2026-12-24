@@ -40,6 +40,7 @@ func (e *StreamError) Error() string { return e.Err.Error() }
 func (e *StreamError) Unwrap() error { return e.Err }
 
 var (
+	ErrStreamWireTooLarge  = errors.New("stream response exceeds the total wire-size limit")
 	ErrStreamLineTooLong   = errors.New("stream line exceeds the size limit")
 	ErrStreamEventTooLarge = errors.New("stream event exceeds the size limit")
 	ErrStreamTooLarge      = errors.New("stream content exceeds the size limit")
@@ -51,16 +52,20 @@ var (
 )
 
 const (
-	maxSSELineBytes  = 256 << 10
-	maxSSEEventBytes = 1 << 20
-	maxStreamContent = 4 << 20
-	maxStreamEvents  = 200_000
-	maxIDNameBytes   = 256
-	minStreamTotal   = 10 * time.Minute
+	maxStreamWireBytes = 8 << 20
+	maxSSELineBytes    = 256 << 10
+	maxSSEEventBytes   = 1 << 20
+	maxStreamContent   = 4 << 20
+	maxStreamEvents    = 200_000
+	maxIDNameBytes     = 256
+	minStreamTotal     = 10 * time.Minute
 )
 
-// streamUsageGrace is how long to wait for the stream to close after a finish
-// signal, so a late usage event can still arrive.
+// streamUsageGrace is how long to wait for more stream data after a finish
+// signal that has no explicit end marker, so a late usage event can still
+// arrive. The wait is fixed: keep-alive comments do not extend it. OpenAI
+// [DONE] ends the stream at once; Gemini has no [DONE] and uses finishReason
+// followed by this fixed grace wait.
 var streamUsageGrace = 3 * time.Second
 
 // streamTotal is the overall cap for one stream: max(timeout, 10 minutes).
@@ -203,6 +208,7 @@ type streamWatch struct {
 	idle   time.Duration
 	timer  *time.Timer
 	total  *time.Timer
+	frozen bool
 }
 
 func newStreamWatch(cancel context.CancelCauseFunc, idle, total time.Duration) *streamWatch {
@@ -216,7 +222,7 @@ func (w *streamWatch) arm() {
 }
 
 func (w *streamWatch) touch() {
-	if w.timer != nil {
+	if w.timer != nil && !w.frozen {
 		w.timer.Reset(w.idle)
 	}
 }
@@ -226,11 +232,55 @@ func (w *streamWatch) setIdle(d time.Duration) {
 	w.touch()
 }
 
+// freezeGrace sets a fixed post-finish grace timer. Later reads, including
+// keep-alive comments, do not reset it.
+func (w *streamWatch) freezeGrace(d time.Duration) {
+	w.idle = d
+	w.frozen = true
+	if w.timer != nil {
+		w.timer.Reset(d)
+	}
+}
+
 func (w *streamWatch) stop() {
 	w.total.Stop()
 	if w.timer != nil {
 		w.timer.Stop()
 	}
+}
+
+// wireLimitReader caps response-body consumption and probes at most one byte
+// past the limit to distinguish exact EOF from overflow.
+type wireLimitReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	overflow bool
+}
+
+func (r *wireLimitReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.overflow {
+		return 0, ErrStreamWireTooLarge
+	}
+	if r.read < r.limit {
+		remaining := r.limit - r.read
+		if int64(len(p)) > remaining {
+			p = p[:int(remaining)]
+		}
+		n, err := r.r.Read(p)
+		r.read += int64(n)
+		return n, err
+	}
+	var probe [1]byte
+	n, err := r.r.Read(probe[:])
+	if n > 0 {
+		r.overflow = true
+		return 0, ErrStreamWireTooLarge
+	}
+	return 0, err
 }
 
 type touchReader struct {
@@ -372,7 +422,8 @@ func readErrorBody(resp *http.Response, timeout time.Duration) string {
 
 // sseState is the provider-specific half of a stream.
 type sseState interface {
-	// event consumes one SSE event. done=true ends the stream early.
+	// event consumes one SSE event. done=true ends the stream at once and
+	// closes the response body.
 	event(data []byte) (done bool, err error)
 	// finished reports that the provider's completion signal was seen.
 	finished() bool
@@ -385,6 +436,7 @@ type sseState interface {
 type streamSpec struct {
 	client       *http.Client
 	endpoint     string
+	wireLimit    int64
 	body         []byte
 	secret       string
 	header       func(*http.Request)
@@ -414,7 +466,11 @@ func runStream(ctx context.Context, sp streamSpec, st sseState) (*Response, erro
 	defer resp.Body.Close()
 
 	w.arm()
-	body := &touchReader{r: resp.Body, w: w}
+	wireLimit := sp.wireLimit
+	if wireLimit <= 0 || wireLimit > maxStreamWireBytes {
+		wireLimit = maxStreamWireBytes
+	}
+	body := &touchReader{r: &wireLimitReader{r: resp.Body, limit: wireLimit}, w: w}
 
 	switch mt := mediaType(resp.Header); mt {
 	case "text/event-stream":
@@ -441,8 +497,10 @@ func runStream(ctx context.Context, sp streamSpec, st sseState) (*Response, erro
 	received, err := readEvents(body, w, st)
 	if err != nil {
 		err = streamCause(ctx, sctx, err)
-		// After the finish signal we only wait a short grace period for a late
-		// usage event. Running out of grace is success, not a stall.
+		// A finish signal without an end marker gets one short fixed grace wait
+		// for a late usage event. Keep-alive comments do not extend the wait;
+		// running out of grace is success, not a stall. An end marker ends the
+		// stream at once and closes the body.
 		if errors.Is(err, ErrStreamIdle) && st.finished() {
 			err = nil
 		}
@@ -477,12 +535,14 @@ func readEvents(body io.Reader, w *streamWatch, st sseState) (received bool, err
 		if err != nil {
 			return received, err
 		}
+		if done {
+			// Stop at the end marker; the caller closes the response body,
+			// so trailing bytes are never read and cannot stall completion.
+			return received, nil
+		}
 		if !graceSet && st.finished() {
 			graceSet = true
-			w.setIdle(streamUsageGrace)
-		}
-		if done {
-			return received, nil
+			w.freezeGrace(streamUsageGrace)
 		}
 	}
 }

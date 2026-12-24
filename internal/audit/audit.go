@@ -228,7 +228,7 @@ func (l *Log) loadChain() (err error) {
 		return nil
 	}
 
-	snap, err := l.verifyDiskLocked(listing, false)
+	snap, err := l.verifyDiskLocked(listing)
 	if err != nil {
 		return err
 	}
@@ -336,7 +336,7 @@ func (l *Log) inspectAuditDirLocked() (auditDirListing, error) {
 	return listing, nil
 }
 
-func (l *Log) verifyDiskLocked(listing auditDirListing, requireFinalNewline bool) (diskSnapshot, error) {
+func (l *Log) verifyDiskLocked(listing auditDirListing) (diskSnapshot, error) {
 	snap := diskSnapshot{
 		hasState:       listing.hasState,
 		hasActive:      listing.hasActive,
@@ -365,7 +365,7 @@ func (l *Log) verifyDiskLocked(listing auditDirListing, requireFinalNewline bool
 			snap.endHash = g
 			return snap, nil
 		}
-		f, info, id, state, err := l.readAndScanLogFile(logBaseName, g, 0, requireFinalNewline)
+		f, info, id, state, err := l.readAndScanLogFile(logBaseName, g, 0)
 		if err != nil {
 			return diskSnapshot{}, err
 		}
@@ -452,7 +452,7 @@ func (l *Log) verifyDiskLocked(listing auditDirListing, requireFinalNewline bool
 	if st.PendingArchive == nil {
 		snap.tipSeq, snap.tipHash, snap.tipGen = st.tip()
 		if listing.hasActive {
-			f, info, id, state, err := l.readAndScanLogFile(logBaseName, snap.tipHash, snap.tipSeq, requireFinalNewline)
+			f, info, id, state, err := l.readAndScanLogFile(logBaseName, snap.tipHash, snap.tipSeq)
 			if err != nil {
 				return diskSnapshot{}, err
 			}
@@ -477,11 +477,11 @@ func (l *Log) verifyDiskLocked(listing auditDirListing, requireFinalNewline bool
 // opener.
 type auditFileOpener func(*os.Root, string) (*os.File, os.FileInfo, error)
 
-func (l *Log) readAndScanLogFile(baseName, baseHash string, baseSeq uint64, requireFinalNewline bool) (*os.File, os.FileInfo, fileID, chainState, error) {
-	return l.readAndScanLogFileWith(openRegularInAuditDir, baseName, baseHash, baseSeq, requireFinalNewline)
+func (l *Log) readAndScanLogFile(baseName, baseHash string, baseSeq uint64) (*os.File, os.FileInfo, fileID, chainState, error) {
+	return l.readAndScanLogFileWith(openRegularInAuditDir, baseName, baseHash, baseSeq)
 }
 
-func (l *Log) readAndScanLogFileWith(open auditFileOpener, baseName, baseHash string, baseSeq uint64, requireFinalNewline bool) (*os.File, os.FileInfo, fileID, chainState, error) {
+func (l *Log) readAndScanLogFileWith(open auditFileOpener, baseName, baseHash string, baseSeq uint64) (*os.File, os.FileInfo, fileID, chainState, error) {
 	f, info, err := open(l.root, baseName)
 	if err != nil {
 		if baseName == logBaseName && errors.Is(err, os.ErrNotExist) {
@@ -494,7 +494,7 @@ func (l *Log) readAndScanLogFileWith(open auditFileOpener, baseName, baseHash st
 		_ = f.Close()
 		return nil, nil, fileID{}, chainState{}, fmt.Errorf("audit: identify %s: %w", baseName, err)
 	}
-	state, err := l.scanFrom(f, 0, baseHash, baseSeq, requireFinalNewline)
+	state, err := l.scanFrom(f, 0, baseHash, baseSeq)
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, fileID{}, chainState{}, err
@@ -523,7 +523,7 @@ func (l *Log) verifyArchiveFile(meta archiveMeta) (fileID, error) {
 	if digest != meta.SHA256 {
 		return fileID{}, fmt.Errorf("audit: archive %s digest mismatch", meta.Name)
 	}
-	state, err := l.scanFrom(f, 0, meta.FirstPrevHash, meta.FirstSequence-1, true)
+	state, err := l.scanFrom(f, 0, meta.FirstPrevHash, meta.FirstSequence-1)
 	if err != nil {
 		return fileID{}, fmt.Errorf("audit: archive %s verification failed: %w", meta.Name, err)
 	}
@@ -555,7 +555,7 @@ func (l *Log) verifyActiveMatchesPending(pa archiveMeta) (fileID, os.FileInfo, c
 	if digest != pa.SHA256 {
 		return fileID{}, nil, chainState{}, errors.New("audit: active log digest does not match pending archive")
 	}
-	state, err := l.scanFrom(f, 0, pa.FirstPrevHash, pa.FirstSequence-1, true)
+	state, err := l.scanFrom(f, 0, pa.FirstPrevHash, pa.FirstSequence-1)
 	if err != nil {
 		return fileID{}, nil, chainState{}, err
 	}
@@ -676,9 +676,9 @@ func (l *Log) verifyAnchorTransition(snap diskSnapshot) error {
 
 // scanFrom verifies a section of the log. start must be a record boundary;
 // baseHash/baseSeq identify the verified state immediately before start.
-// requireFinalNewline rejects a partially written trailing record, which is
-// only acceptable while loading an existing file.
-func (l *Log) scanFrom(f *os.File, start int64, baseHash string, baseSeq uint64, requireFinalNewline bool) (chainState, error) {
+// Every non-empty record must end in a newline.
+// An unterminated tail has ambiguous commit status and is rejected, not repaired.
+func (l *Log) scanFrom(f *os.File, start int64, baseHash string, baseSeq uint64) (chainState, error) {
 	state := chainState{lastHash: baseHash, seq: baseSeq, size: start}
 	if start < 0 {
 		return state, errors.New("audit: invalid scan offset")
@@ -708,7 +708,7 @@ func (l *Log) scanFrom(f *os.File, start int64, baseHash string, baseSeq uint64,
 			if complete {
 				line = raw[:len(raw)-1]
 			}
-			if !complete && requireFinalNewline {
+			if !complete {
 				return chainState{}, fmt.Errorf("audit: incomplete trailing record at offset %d", pos)
 			}
 			trimmed := strings.TrimSpace(string(line))
@@ -963,7 +963,7 @@ func (l *Log) prepareWriteStateLocked(listing auditDirListing) (statePayload, in
 		}
 	}
 
-	snap, err := l.verifyDiskLocked(listing, true)
+	snap, err := l.verifyDiskLocked(listing)
 	if err != nil {
 		return statePayload{}, 0, false, err
 	}
@@ -1057,7 +1057,7 @@ func (l *Log) tryFastAppendVerifyLocked(listing auditDirListing) (bool, statePay
 
 func (l *Log) rotateActiveLocked(st statePayload) (statePayload, error) {
 	// T1: full verification of active audit.log before sealing it into an archive.
-	f, info, _, state, err := l.readAndScanLogFileWith(openRegularForSealInAuditDir, logBaseName, l.activeBaseHash, l.activeBaseSeq, true)
+	f, info, _, state, err := l.readAndScanLogFileWith(openRegularForSealInAuditDir, logBaseName, l.activeBaseHash, l.activeBaseSeq)
 	if err != nil {
 		return st, err
 	}
@@ -1220,7 +1220,7 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 
 	if !l.anchored || !l.anchor.hasID {
 		if size > 0 {
-			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, true)
+			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq)
 			if err != nil {
 				return err
 			}
@@ -1248,7 +1248,12 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 		if size-l.anchor.offset > maxAppendVerifyLen {
 			return fmt.Errorf("audit: %d unverified bytes appended; refusing to append", size-l.anchor.offset)
 		}
-		state, err := l.scanFrom(f, l.anchor.offset, l.prevHash, l.sequence, true)
+		if len(l.anchor.tail) > 0 {
+			if err := verifyTailAtOffset(f, l.anchor.offset, l.anchor.tail); err != nil {
+				return err
+			}
+		}
+		state, err := l.scanFrom(f, l.anchor.offset, l.prevHash, l.sequence)
 		if err != nil {
 			return err
 		}
@@ -1260,7 +1265,7 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 		if !info.ModTime().Equal(l.anchor.modTime) {
 			// Metadata changed without a size change: a prefix may have been
 			// rewritten. Re-verify the whole active file from its base.
-			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, true)
+			state, err := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq)
 			if err != nil {
 				return err
 			}
@@ -1276,7 +1281,7 @@ func (l *Log) verifyAppendPoint(f *os.File, info os.FileInfo, id fileID) error {
 			if err := verifyTailAtOffset(f, l.anchor.offset, l.anchor.tail); err != nil {
 				// A trailing blank line or a rewritten tail invalidates the fast
 				// path; re-verify the active file before deciding to fail.
-				state, scanErr := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq, true)
+				state, scanErr := l.scanFrom(f, 0, l.activeBaseHash, l.activeBaseSeq)
 				if scanErr != nil {
 					return scanErr
 				}
@@ -1342,7 +1347,7 @@ func (l *Log) Verify() (err error) {
 	if err != nil {
 		return err
 	}
-	snap, err := l.verifyDiskLocked(listing, false)
+	snap, err := l.verifyDiskLocked(listing)
 	if err != nil {
 		return err
 	}
