@@ -57,7 +57,7 @@ func cleanupStaleSecureTempFiles(configDir string, now time.Time, remove func(st
 		return fmt.Errorf("verify Nabd configuration directory: %w", err)
 	}
 	if !openedDirInfo.IsDir() || !os.SameFile(dirInfo, openedDirInfo) {
-		return errors.New("Nabd configuration directory changed during cleanup")
+		return errors.New("nabd configuration directory changed during cleanup")
 	}
 	entries, err := dir.ReadDir(-1)
 	if err != nil {

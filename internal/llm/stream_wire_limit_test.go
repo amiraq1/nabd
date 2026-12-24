@@ -55,7 +55,7 @@ func TestWireLimitReaderProbesOnlyOneOverflowByte(t *testing.T) {
 	}
 }
 
-func readSSEWithWireLimit(raw string, limit int64) ([]string, error, int) {
+func readSSEWithWireLimit(raw string, limit int64) ([]string, int, error) {
 	src := &shortReadCounter{r: strings.NewReader(raw), chunkSize: 5}
 	limited := &wireLimitReader{r: src, limit: limit}
 	reader := newSSEReader(limited)
@@ -63,7 +63,7 @@ func readSSEWithWireLimit(raw string, limit int64) ([]string, error, int) {
 	for {
 		data, err := reader.next()
 		if err != nil {
-			return events, err, src.consumed
+			return events, src.consumed, err
 		}
 		events = append(events, string(data))
 	}
@@ -94,7 +94,7 @@ func TestSSEWireLimitCountsCommentsMetadataAndEvents(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			limit := int64(len(tc.raw) - 1)
-			_, err, consumed := readSSEWithWireLimit(tc.raw, limit)
+			_, consumed, err := readSSEWithWireLimit(tc.raw, limit)
 			if !errors.Is(err, ErrStreamWireTooLarge) {
 				t.Fatalf("parser error = %v, want ErrStreamWireTooLarge", err)
 			}
@@ -114,7 +114,7 @@ func TestSSEWireLimitPreservesLFAndCRLFParsing(t *testing.T) {
 		{name: "CRLF", raw: "data: first\r\n\r\ndata: second\r\n\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			events, err, consumed := readSSEWithWireLimit(tc.raw, int64(len(tc.raw)))
+			events, consumed, err := readSSEWithWireLimit(tc.raw, int64(len(tc.raw)))
 			if !errors.Is(err, io.EOF) {
 				t.Fatalf("parser error = %v, want EOF", err)
 			}

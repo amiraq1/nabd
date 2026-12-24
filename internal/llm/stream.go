@@ -227,11 +227,6 @@ func (w *streamWatch) touch() {
 	}
 }
 
-func (w *streamWatch) setIdle(d time.Duration) {
-	w.idle = d
-	w.touch()
-}
-
 // freezeGrace sets a fixed post-finish grace timer. Later reads, including
 // keep-alive comments, do not reset it.
 func (w *streamWatch) freezeGrace(d time.Duration) {
