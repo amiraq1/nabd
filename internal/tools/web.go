@@ -658,7 +658,7 @@ func CanonicalWebFetchURL(rawArgs json.RawMessage) (canonicalURL string, parsed 
 	if err := decodeStrictJSONObject(rawArgs, &p); err != nil {
 		return "", nil, "", fmt.Errorf("invalid web_fetch arguments: %w", err)
 	}
-	targetURL, err := validateExternalURL(p.URL)
+	targetURL, err := validateFetchTargetURL(p.URL)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -725,6 +725,12 @@ func (r *Registry) executeWebFetch(ctx context.Context, rawArgs json.RawMessage)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", formatProviderHTTPError("web_fetch", resp, secretKey, "")
+	}
+
+	// Content-Type is checked before the body is read, so a binary or opaque
+	// payload never enters memory or the model context.
+	if err := validateWebContentTypeHeader(resp.Header.Get("Content-Type")); err != nil {
+		return "", err
 	}
 
 	rawBody, sourceTruncated, err := readBoundedBody(resp, maxCompressedBodyBytes, maxDecompressedBodyBytes)
@@ -831,13 +837,36 @@ func executeFirecrawlScrape(ctx context.Context, cfg *WebConfig, fullTargetURL, 
 	return buildFetchOutput("firecrawl", safeDisplayURL, "text/markdown", parsed.Data.Metadata.Title, parsed.Data.Markdown, sourceTruncated)
 }
 
-func formatProviderHTTPError(provider string, resp *http.Response, secretKey, sensitiveQuery string) error {
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-	snippet := sanitizeErrorText(string(raw), secretKey, sensitiveQuery)
-	if snippet == "" {
-		return fmt.Errorf("%s returned HTTP %d", provider, resp.StatusCode)
+// providerErrorKind maps an HTTP status to a short, fixed message. The raw
+// provider body and headers never reach the caller: they can echo request
+// data, keys, or internal hostnames into the chat log and history.
+func providerErrorKind(status int) string {
+	switch {
+	case status == http.StatusBadRequest:
+		return "bad request"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return "authentication failed; check the provider API key"
+	case status == http.StatusNotFound:
+		return "endpoint not found"
+	case status == http.StatusRequestTimeout || status == http.StatusGatewayTimeout:
+		return "provider timed out"
+	case status == http.StatusTooManyRequests:
+		return "rate limited by provider"
+	case status >= 500:
+		return "provider server error"
+	default:
+		return "request failed"
 	}
-	return fmt.Errorf("%s returned HTTP %d: %s", provider, resp.StatusCode, snippet)
+}
+
+// formatProviderHTTPError reports only the provider name, the HTTP status and a
+// fixed category. The response body is drained (bounded) for connection reuse
+// and then discarded, never included in the error text.
+func formatProviderHTTPError(provider string, resp *http.Response, _ string, _ string) error {
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+	}
+	return fmt.Errorf("%s returned HTTP %d (%s)", provider, resp.StatusCode, providerErrorKind(resp.StatusCode))
 }
 
 func sanitizeErrorText(raw, secretKey, sensitiveQuery string) string {

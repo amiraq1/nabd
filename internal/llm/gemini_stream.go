@@ -44,8 +44,8 @@ type geminiStreamChunk struct {
 
 // geminiStream accumulates one streamGenerateContent reply (alt=sse). Each SSE
 // event is a full GenerateContentResponse carrying the next slice of the first
-// candidate. Gemini sends no [DONE]; completion is a finishReason followed by a
-// clean close.
+// candidate. Gemini sends no [DONE]; completion is a finishReason, and a short
+// fixed grace wait after it allows a late usage chunk to arrive.
 type geminiStream struct {
 	onDelta   func(Delta)
 	secret    string
@@ -197,10 +197,11 @@ func (c *GeminiClient) ChatStream(ctx context.Context, req Request, onDelta func
 	secret := c.cfg.APIKey.SecretValue()
 
 	resp, err := runStream(ctx, streamSpec{
-		client:   c.streamHTTP,
-		endpoint: endpoint,
-		body:     body,
-		secret:   secret,
+		client:    c.streamHTTP,
+		endpoint:  endpoint,
+		wireLimit: maxStreamWireBytes,
+		body:      body,
+		secret:    secret,
 		header: func(r *http.Request) {
 			if secret != "" {
 				r.Header.Set("x-goog-api-key", secret)

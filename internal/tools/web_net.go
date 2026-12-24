@@ -266,6 +266,26 @@ func validateExternalURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// defaultHTTPSPort is the only port web_fetch may target. Non-standard ports
+// are a way to reach internal services (admin panels, SSH, Redis) that the
+// public-IP rules alone would not stop, so they are rejected up front.
+const defaultHTTPSPort = "443"
+
+// validateFetchTargetURL applies the stricter web_fetch rules on top of
+// validateExternalURL: HTTPS only, and only the default HTTPS port 443 (an
+// omitted port means 443). Redirect hops use the same function, so a
+// downgraded or re-ported Location is blocked before the next request is built.
+func validateFetchTargetURL(raw string) (*url.URL, error) {
+	u, err := validateExternalURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	if p := u.Port(); p != "" && p != defaultHTTPSPort {
+		return nil, fmt.Errorf("unsupported port %q: only the default HTTPS port %s is allowed", p, defaultHTTPSPort)
+	}
+	return u, nil
+}
+
 // resolveAndVerifyPublicIPs resolves host and guarantees ALL returned IPs pass public IP checks.
 // Mixed public+private DNS results are rejected conservatively.
 func resolveAndVerifyPublicIPs(ctx context.Context, host string, resolver ipResolver) ([]netip.Addr, error) {
@@ -397,7 +417,7 @@ func createFetchHTTPClient(hooks *webNetHooks, timeout time.Duration) *http.Clie
 			if len(via) > maxFetchRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxFetchRedirects)
 			}
-			if _, err := validateExternalURL(req.URL.String()); err != nil {
+			if _, err := validateFetchTargetURL(req.URL.String()); err != nil {
 				return fmt.Errorf("redirect blocked: %w", err)
 			}
 			// Prevent credential and referrer leakage across any redirect hops

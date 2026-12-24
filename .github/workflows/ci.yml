@@ -189,6 +189,7 @@ jobs:
           check ./cmd/agent TestProviderErrorAndAuditNeverContainAPIKey
           check ./internal/audit TestCheckpointRejectsRestoredOlderSnapshot
           check ./internal/audit TestCheckpointRejectsDeletedLog
+          check ./cmd/agent TestResetConfigValidatesDirectoryBeforeRemoving
 
       # Bounded active fuzzing. Plain `go test` only replays seed corpora.
       # FuzzResolveSafePath needs ~30s just to gather its baseline coverage on a

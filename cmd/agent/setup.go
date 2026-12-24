@@ -216,6 +216,18 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("creating temp file in %s: %w", dir, err)
 	}
 	tmpPath := tmpFile.Name()
+	// Hold an exclusive lock on the temp file's own handle while it exists so a
+	// concurrent stale-file cleanup cannot remove an active setup operation's
+	// temp file. Closing the handle (or renaming it away) releases the lock.
+	_, locked, lockErr := tryLockSecureTempFile(tmpFile)
+	if lockErr != nil || !locked {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		if lockErr != nil {
+			return fmt.Errorf("locking temporary file for %s: %w", filename, lockErr)
+		}
+		return fmt.Errorf("locking temporary file for %s: file is already locked", filename)
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -305,8 +317,27 @@ func SaveConfigAndKey(configDir string, cfg SavedConfig, apiKey string) error {
 	return nil
 }
 
-// ResetConfig removes only the saved configuration and key files.
+// ResetConfig removes only the saved configuration and key files, plus stale
+// Nabd temporary secret files left behind by an interrupted setup. The config
+// directory is validated first: a symlinked or non-directory path is rejected
+// before any file is removed. Temporary files are removed only when they match
+// writeSecureFile's exact naming convention, are older than staleSecureTempAge,
+// and are not locked by a live setup operation. Cleanup failures are reported
+// without file contents.
 func ResetConfig(configDir string) error {
+	if strings.TrimSpace(configDir) == "" {
+		return errors.New("configuration directory must not be empty")
+	}
+	info, err := os.Lstat(configDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect Nabd configuration directory %s: %w", configDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing to reset configuration in %s: not a real directory; no keys were deleted", configDir)
+	}
 	files := []string{"config.json", "api_key", "gemini_api_key"}
 	var errs []error
 	for _, f := range files {
@@ -314,6 +345,9 @@ func ResetConfig(configDir string) error {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
+	}
+	if err := cleanupStaleSecureTempFiles(configDir, time.Now(), nil); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

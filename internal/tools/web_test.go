@@ -1069,11 +1069,20 @@ func TestWebHTMLHardeningAndShortQueryRedaction(t *testing.T) {
 		t.Fatalf("expected invalid result URL to be neutralized, got: %s", outSearch)
 	}
 
-	// 3. Short query ("go") must NOT corrupt "google" in error messages, while redacting q=go
+	// 3. Provider error bodies stay out of the error text (M-08). This handler
+	// answers 502 with "upstream google backend failed for q=go"; neither the
+	// body nor the query may reach the model. Short-query redaction is still
+	// checked directly on the helper used for provider JSON error fields.
 	reg.webConfig.Endpoint = "https://example.com/search-500"
 	outErr := runWebToolApproved(t, reg, "web_search", map[string]any{"query": "go"})
-	if !strings.Contains(outErr, "google") || strings.Contains(outErr, "q=go") {
-		t.Fatalf("short query redaction corrupted error or failed to redact q=go: %s", outErr)
+	if !strings.Contains(outErr, "HTTP 502") || !strings.Contains(outErr, "provider server error") {
+		t.Fatalf("expected sanitized provider error, got: %s", outErr)
+	}
+	if strings.Contains(outErr, "google") || strings.Contains(outErr, "q=go") || strings.Contains(outErr, "upstream") {
+		t.Fatalf("provider error body leaked into output: %s", outErr)
+	}
+	if got := redactSensitiveQuery("backend google failed for q=go", "go"); !strings.Contains(got, "google") || strings.Contains(got, "q=go") {
+		t.Fatalf("short query redaction broke: %q", got)
 	}
 
 	// 4. Trailing JSON tokens & control chars rejected
