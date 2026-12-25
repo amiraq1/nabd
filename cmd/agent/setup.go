@@ -266,18 +266,11 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 	}
 
 	// os.Rename replaces an existing target atomically (MoveFileEx with
-	// MOVEFILE_REPLACE_EXISTING on Windows). Removing the target first would
-	// open a window with no file at all, and a crash inside it would lose the
-	// key, so removal is only a fallback for a target held open without
-	// FILE_SHARE_DELETE.
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		if runtime.GOOS != "windows" {
-			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
-		}
-		_ = os.Remove(targetPath)
-		if err2 := os.Rename(tmpPath, targetPath); err2 != nil {
-			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err2)
-		}
+	// MOVEFILE_REPLACE_EXISTING on Windows). The target is never deleted to
+	// force a replacement: on failure the old file keeps its content and the
+	// deferred cleanup removes the staged temp file.
+	if err := renameSecureTempFile(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
 	}
 
 	cleanup = false
