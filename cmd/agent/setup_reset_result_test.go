@@ -47,7 +47,7 @@ func TestResetConfigCleanupFailureAfterKeyDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = prepareFailingStaleTemp(t, dir2, "config.json.tmp-67890")
+	stale2 := prepareFailingStaleTemp(t, dir2, "config.json.tmp-67890")
 	var stdout, stderr bytes.Buffer
 	code := runSetupWithOptions(setupOptions{
 		Stdin:      strings.NewReader("y\n"),
@@ -63,6 +63,14 @@ func TestResetConfigCleanupFailureAfterKeyDeletion(t *testing.T) {
 	stderrLower := strings.ToLower(stderr.String())
 	if !strings.Contains(stderrLower, "removed") || !strings.Contains(stderrLower, "remain") {
 		t.Fatalf("CLI stderr must state what was removed and what remains: %q", stderr.String())
+	}
+	for _, name := range []string{"config.json", "api_key", "gemini_api_key"} {
+		if _, serr := os.Stat(filepath.Join(dir2, name)); !os.IsNotExist(serr) {
+			t.Fatalf("CLI reported removed but primary file %s still on disk (stat err=%v); stderr=%q", name, serr, stderr.String())
+		}
+	}
+	if _, serr := os.Stat(stale2); serr != nil {
+		t.Fatalf("CLI reported remaining stale temp but %s is not on disk: %v", stale2, serr)
 	}
 }
 
@@ -90,26 +98,62 @@ func TestResetConfigPrimaryRemovalFailureNotReportedAsDeleted(t *testing.T) {
 	if !strings.Contains(lower, "still on disk") && !strings.Contains(lower, "not removed") {
 		t.Fatalf("error must explicitly state primary files were not removed / still on disk: %v", err)
 	}
-	var rerr *resetConfigError
-	if !errors.As(err, &rerr) {
-		t.Fatalf("expected *resetConfigError, got %T", err)
-	}
 	// restrictFileDelete protects config.json on every OS (other files may also
-	// fail on Unix directory chmod, or succeed on Windows); whatever happened,
-	// the reported removed/failed lists and text must match on-disk reality.
+	// fail on Unix directory chmod, or succeed on Windows). Verify from the
+	// observable error text alone — without internal error types — that every
+	// primary file is classified consistently with its on-disk state.
 	if _, serr := os.Stat(filepath.Join(dir, "config.json")); serr != nil {
 		t.Fatalf("protected config.json must still exist on disk: %v", serr)
 	}
-	if !containsString(rerr.failed, "config.json") {
-		t.Fatalf("config.json must be reported as not removed (failed=%v removed=%v)", rerr.failed, rerr.removed)
-	}
+	failedPart, removedPart := splitResetReportLists(t, lower)
+	failedList := parseNameList(failedPart)
+	removedList := parseNameList(removedPart)
 	for _, name := range []string{"config.json", "api_key", "gemini_api_key"} {
 		_, serr := os.Stat(filepath.Join(dir, name))
 		onDisk := !os.IsNotExist(serr)
-		if onDisk != containsString(rerr.failed, name) || onDisk == containsString(rerr.removed, name) {
-			t.Fatalf("report mismatch for %s: onDisk=%v failed=%v removed=%v", name, onDisk, rerr.failed, rerr.removed)
+		inFailed := containsString(failedList, name)
+		inRemoved := containsString(removedList, name)
+		if onDisk != inFailed || onDisk == inRemoved || (inFailed == inRemoved) {
+			t.Fatalf("report text mismatch for %s: onDisk=%v failedList=%v removedList=%v; msg=%v", name, onDisk, failedList, removedList, err)
 		}
 	}
+}
+
+// splitResetReportLists extracts the "not removed" list and the optional
+// "removed primary files [...]" list from the reset error text.
+func splitResetReportLists(t *testing.T, lowerMsg string) (failedPart, removedPart string) {
+	t.Helper()
+	_, afterMarker, ok := strings.Cut(lowerMsg, "not removed):")
+	if !ok {
+		t.Fatalf("error message lacks 'not removed)' failed-list section: %s", lowerMsg)
+	}
+	failedPart = afterMarker
+	end := len(afterMarker)
+	if i := strings.Index(afterMarker, ";"); i >= 0 && i < end {
+		end = i
+	}
+	if i := strings.Index(afterMarker, ": "); i >= 0 && i < end {
+		end = i
+	}
+	failedPart = afterMarker[:end]
+	if start := strings.Index(lowerMsg, "removed primary files ["); start >= 0 {
+		rest := lowerMsg[start+len("removed primary files ["):]
+		if closeIdx := strings.Index(rest, "]"); closeIdx >= 0 {
+			removedPart = rest[:closeIdx]
+		}
+	}
+	return failedPart, removedPart
+}
+
+func parseNameList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func containsString(list []string, want string) bool {
