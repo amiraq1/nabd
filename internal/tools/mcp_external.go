@@ -77,6 +77,22 @@ func mcpGuardPath() (string, error) {
 	return path, nil
 }
 
+// mcpServerLaunchCommand returns the sandbox target executable and its argv
+// (excluding argv[0], which Wrap supplies). Without a user guard, the built-in
+// guard execs the server directly. With a user guard, the user guard is the
+// outer wrapper and receives its own args before the built-in guard command:
+// [UserGuardArgs..., guard, executable, args...].
+func mcpServerLaunchCommand(cfg MCPServerConfig) (string, []string) {
+	if cfg.UserGuard != "" {
+		args := make([]string, 0, len(cfg.UserGuardArgs)+len(cfg.Args)+2)
+		args = append(args, cfg.UserGuardArgs...)
+		args = append(args, cfg.Guard, cfg.Executable)
+		args = append(args, cfg.Args...)
+		return cfg.UserGuard, args
+	}
+	return cfg.Guard, append([]string{cfg.Executable}, cfg.Args...)
+}
+
 // callExternalMCPServer launches a user-preconfigured server inside the proven
 // sandbox. The model cannot choose an executable or an environment variable.
 func callExternalMCPServer(ctx context.Context, dir string, b sandbox.Backend, server MCPServer, tool string, args map[string]any) (output string, retErr error) {
@@ -84,14 +100,7 @@ func callExternalMCPServer(ctx context.Context, dir string, b sandbox.Backend, s
 		return "", fmt.Errorf("mcp_call is disabled: no proven execution sandbox is active")
 	}
 	guard := server.Config.Guard
-	targetArgs := append([]string{server.Config.Executable}, server.Config.Args...)
-	outer := guard
-	if server.Config.UserGuard != "" {
-		// A user guard is an outer wrapper: it receives the built-in guard
-		// command and its arguments, then the configured server command.
-		outer = server.Config.UserGuard
-		targetArgs = append([]string{guard}, append(targetArgs, server.Config.UserGuardArgs...)...)
-	}
+	outer, targetArgs := mcpServerLaunchCommand(server.Config)
 	maskedDirs, maskedFiles, err := collectSensitiveWorkspaceMasks(dir)
 	if err != nil {
 		return "", err

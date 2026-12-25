@@ -10,10 +10,15 @@ import (
 )
 
 // OpenFileNoFollow performs component-wise Lstat symlink rejection on non-Unix,
-// non-Windows platforms before opening and statting the descriptor.
+// non-Windows platforms before opening and statting the descriptor. It fails
+// closed when permission, owner, or executable policy flags are requested,
+// because this backend cannot enforce them.
 func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error) {
 	if strings.TrimSpace(path) == "" || strings.ContainsAny(path, "\x00\r\n") {
 		return nil, nil, fmt.Errorf("%w: %q", ErrInvalidPath, path)
+	}
+	if pol.RequireOwner || pol.StrictPrivateMode || pol.RejectGroupWrite || pol.RejectExecutable || pol.RequireExecutable {
+		return nil, nil, fmt.Errorf("safefs: requested policy flags (RequireOwner, StrictPrivateMode, RejectGroupWrite, RejectExecutable, or RequireExecutable) are not supported on this platform; refusing to open")
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
