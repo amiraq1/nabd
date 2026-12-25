@@ -131,8 +131,13 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          prerelease_args=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease --latest=false)
+          fi
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
+            "${prerelease_args[@]}" \
             --title "$TAG" \
             --notes "Built from commit ${GITHUB_SHA} by workflow run ${GITHUB_RUN_ID}. Verify with: gh attestation verify <file> --repo ${GITHUB_REPOSITORY}"
