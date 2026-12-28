@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,12 +40,19 @@ func setupHelpers(t *testing.T) (string, string) {
 
 func requireBwrap(t *testing.T) *linuxBackend {
 	t.Helper()
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("bubblewrap is not installed; sandbox cannot be proven here")
-	}
 	b, ok := Current().(*linuxBackend)
-	if !ok || !b.Available() {
-		t.Fatal("linux backend unavailable although bwrap exists")
+	if !ok {
+		t.Fatal("linux backend has an unexpected type")
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if !b.Available() {
+		// An installed but rejected bubblewrap is a failure, not an absence.
+		for _, p := range defaultBwrapCandidates {
+			if _, err := os.Lstat(p); err == nil {
+				t.Fatalf("bubblewrap exists at %s but is not trusted: %s", p, b.UnavailableReason())
+			}
+		}
+		t.Skip("bubblewrap is not installed; sandbox cannot be proven here")
 	}
 	return b
 }
@@ -104,14 +112,14 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(cmd.Args, "\x00")
+	joined := strings.Join(cmd.cmd.Args, "\x00")
 	for _, flag := range []string{
 		"--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc",
 		"--unshare-uts", "--new-session", "--die-with-parent", "--clearenv",
 		"--ro-bind", "--tmpfs", "--chdir", "--setenv",
 	} {
 		if !strings.Contains(joined, flag) {
-			t.Errorf("missing sandbox flag %q in %v", flag, cmd.Args)
+			t.Errorf("missing sandbox flag %q in %v", flag, cmd.cmd.Args)
 		}
 	}
 	if !strings.Contains(joined, "--ro-bind\x00"+dir+"\x00/workspace") {
@@ -123,10 +131,10 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if strings.Contains(joined, "NABD_API_KEY") {
 		t.Errorf("parent secrets leaked into sandbox arguments")
 	}
-	if cmd.Env == nil {
+	if cmd.cmd.Env == nil {
 		t.Fatal("expected explicit cmd.Env on bwrap command, got nil (inherits parent environment)")
 	}
-	for _, entry := range cmd.Env {
+	for _, entry := range cmd.cmd.Env {
 		if strings.HasPrefix(entry, "NABD_API_KEY=") ||
 			strings.HasPrefix(entry, "NABD_AUDIT_ANCHOR=") ||
 			strings.HasPrefix(entry, "NABD_FIRECRAWL_API_KEY=") {
@@ -138,7 +146,7 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(cmd.Args, "\x00"), "--bind\x00"+dir+"\x00/workspace") {
+	if !strings.Contains(strings.Join(cmd.cmd.Args, "\x00"), "--bind\x00"+dir+"\x00/workspace") {
 		t.Errorf("writable workspace bind missing")
 	}
 }
@@ -259,5 +267,120 @@ func main() {
 		if runErr != nil {
 			t.Fatalf("sandbox ro_probe (writable=%v) failed: %v\n%s", writable, runErr, out)
 		}
+	}
+}
+
+// TestLinuxSandboxDoesNotLeakHostSecrets runs a real sandboxed program that
+// prints its environment and open descriptors.
+func TestLinuxSandboxDoesNotLeakHostSecrets(t *testing.T) {
+	const marker = "host-secret-marker-5c1e"
+	for _, k := range []string{"NABD_SECRET_MARKER", "NABD_API_KEY", "GITHUB_TOKEN"} {
+		t.Setenv(k, marker)
+	}
+	b := requireBwrap(t)
+	setupHelpers(t)
+	src := `package main
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+)
+
+func main() {
+	for _, e := range os.Environ() {
+		fmt.Println("ENV", e)
+	}
+	// Raw syscalls: os.ReadDir would start the runtime poller, which opens
+	// its own epoll descriptor and would be reported as a leak.
+	dfd, err := syscall.Open("/proc/self/fd", syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		fmt.Println("FDERR", err)
+		return
+	}
+	buf := make([]byte, 8192)
+	n, _ := syscall.ReadDirent(dfd, buf)
+	_, _, names := syscall.ParseDirent(buf[:n], -1, nil)
+	for _, name := range names {
+		if name != "." && name != ".." && name != fmt.Sprint(dfd) {
+			fmt.Println("FD", name)
+		}
+	}
+}
+`
+	dir := t.TempDir()
+	srcFile := filepath.Join(dir, "envdump.go")
+	if err := os.WriteFile(srcFile, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "envdump")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, srcFile)
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("test setup: build: %v: %s", err, out)
+	}
+	cmd, err := b.Wrap(context.Background(), Profile{
+		WorkDir: t.TempDir(), Env: []string{"HOME=/tmp"},
+		MemoryLimitBytes: proofMemory, ProcessLimit: proofProcesses,
+	}, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandboxed run failed: %v: %s", err, out)
+	}
+	text := string(out)
+	if strings.Contains(text, marker) || strings.Contains(text, "NABD_") || strings.Contains(text, "GITHUB_TOKEN") {
+		t.Fatalf("security failure: host secret visible inside the sandbox:\n%s", text)
+	}
+	if strings.Contains(text, "FDERR") {
+		t.Fatalf("test setup: descriptor listing failed:\n%s", text)
+	}
+	if !strings.Contains(text, "ENV HOME=/tmp") {
+		t.Fatalf("sandbox environment is missing the profile variable:\n%s", text)
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "FD ") {
+			f := strings.Fields(line)
+			if len(f) != 2 || (f[1] != "0" && f[1] != "1" && f[1] != "2") {
+				t.Fatalf("security failure: inherited descriptor reached the sandboxed program: %s", line)
+			}
+		}
+	}
+}
+
+// TestBackendCloseDuringProveFailsClosed closes the backend at a fixed point:
+// after the SECOND (last) probe has run successfully inside the real sandbox
+// and before its result is accepted. Both modes then complete on the probes'
+// own descriptors, so the only thing that can reject the proof is the final
+// Available check in Prove. Without that check this test fails. A14-R3.
+// TestLinuxSandboxProof is the positive control (same probe, same bwrap, no
+// Close).
+func TestBackendCloseDuringProveFailsClosed(t *testing.T) {
+	requireBwrap(t)
+	setupHelpers(t)
+	cfg := productionConfig()
+	var b *linuxBackend
+	var closes int
+	cfg.afterProbeRun = func() {
+		closes++
+		if closes == 2 {
+			_ = b.Close()
+		}
+	}
+	b = newLinuxBackend(cfg)
+	t.Cleanup(func() { _ = b.Close() })
+	if !b.Available() {
+		t.Fatalf("test setup: %s", b.UnavailableReason())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	err := b.Prove(ctx)
+	if closes != 2 {
+		t.Fatalf("test setup: both probe runs must complete (hook ran %d times): %v", closes, err)
+	}
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "closed during the proof") {
+		t.Fatalf("security failure: Prove = %v; the final open-backend check must reject a proof whose backend was closed after the last probe", err)
 	}
 }

@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"reflect"
 	"testing"
 
@@ -23,7 +22,9 @@ func (b *captureWrapBackend) Prove(context.Context) error {
 	return errors.New("not implemented in test backend")
 }
 
-func (b *captureWrapBackend) Wrap(_ context.Context, _ sandbox.Profile, executable string, args ...string) (*exec.Cmd, error) {
+func (b *captureWrapBackend) Close() error { return nil }
+
+func (b *captureWrapBackend) Wrap(_ context.Context, _ sandbox.Profile, executable string, args ...string) (*sandbox.Command, error) {
 	b.gotExecutable = executable
 	b.gotArgs = append([]string(nil), args...)
 	return nil, errCaptureWrapArgs

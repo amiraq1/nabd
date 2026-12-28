@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -85,8 +84,12 @@ type Profile struct {
 type Backend interface {
 	Name() string
 	Available() bool
-	Wrap(ctx context.Context, p Profile, executable string, args ...string) (*exec.Cmd, error)
+	// Wrap prepares a sandboxed command. The caller must Start it or Close it.
+	Wrap(ctx context.Context, p Profile, executable string, args ...string) (*Command, error)
 	Prove(ctx context.Context) error
+	// Close releases the backend. Later Wrap and Prove calls fail closed;
+	// Commands already returned keep working. Close is idempotent.
+	Close() error
 }
 
 // Current returns the platform backend. It may be unavailable; callers must
@@ -107,12 +110,25 @@ func Enabled(ctx context.Context, optIn bool) (Backend, error) {
 	}
 	b := Current()
 	if b == nil || !b.Available() {
-		return nil, fmt.Errorf("%w: no supported isolation backend", ErrUnavailable)
+		reason := "no supported isolation backend"
+		if r, ok := b.(interface{ UnavailableReason() string }); ok && r.UnavailableReason() != "" {
+			reason += ": " + r.UnavailableReason()
+		}
+		releaseBackend(b)
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, reason)
 	}
 	if err := b.Prove(ctx); err != nil {
+		releaseBackend(b)
 		return nil, fmt.Errorf("%w: proof failed: %v", ErrUnavailable, err)
 	}
 	return b, nil
+}
+
+// releaseBackend closes the descriptors a rejected backend holds.
+func releaseBackend(b Backend) {
+	if b != nil {
+		_ = b.Close()
+	}
 }
 
 // Validate checks a profile before a backend uses it. It rejects relative

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestSandboxMCPInitializeCallAndClose(t *testing.T) {
 	// closed".
 	childStderr := &boundedBuffer{}
 	oldHook := mcpProcessStderrHook
-	mcpProcessStderrHook = func(cmd *exec.Cmd) { cmd.Stderr = childStderr }
+	mcpProcessStderrHook = func() io.Writer { return childStderr }
 	t.Cleanup(func() { mcpProcessStderrHook = oldHook })
 
 	r, args, _ := sandboxMCPSetup(t, "env")

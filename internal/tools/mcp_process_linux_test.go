@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -25,13 +26,13 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errStderrSink }
 // server was reported as a clean shutdown.
 func TestSandboxMCPProcessPropagatesWaitError(t *testing.T) {
 	old := mcpProcessStderrHook
-	mcpProcessStderrHook = func(cmd *exec.Cmd) { cmd.Stderr = failingWriter{} }
+	mcpProcessStderrHook = func() io.Writer { return failingWriter{} }
 	t.Cleanup(func() { mcpProcessStderrHook = old })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.Command("/bin/sh", "-c", "echo boom >&2")
-	p, stdin, stdout, err := startMCPProcessWithCmd(ctx, cmd)
+	p, stdin, stdout, err := startMCPProcessWithCmd(ctx, execProc{cmd})
 	if err != nil {
 		t.Skipf("cannot start /bin/sh: %v", err)
 	}
@@ -50,7 +51,7 @@ func TestSandboxMCPProcessPropagatesWaitError(t *testing.T) {
 func TestSandboxMCPProcessClosesPipesOnCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	p, stdin, stdout, err := startMCPProcessWithCmd(ctx, exec.Command("/bin/sleep", "30"))
+	p, stdin, stdout, err := startMCPProcessWithCmd(ctx, execProc{exec.Command("/bin/sleep", "30")})
 	if err != nil {
 		t.Skipf("cannot start /bin/sleep: %v", err)
 	}
