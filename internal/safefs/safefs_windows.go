@@ -101,6 +101,9 @@ func VerifyDirNoReparseWindows(fullPath string) (*os.File, error) {
 		_ = f.Close()
 		return nil, ErrNotDirectory
 	}
+	if afterDirVerifiedHook != nil {
+		afterDirVerifiedHook(fullPath)
+	}
 	return f, nil
 }
 
@@ -242,9 +245,6 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 		}
 		chain = append(chain, fp)
 		cur = next
-		if afterDirVerifiedHook != nil {
-			afterDirVerifiedHook(cur)
-		}
 	}
 	f, info, err := OpenRegularNoReparseWindows(cur)
 	if err != nil {
@@ -279,11 +279,6 @@ func OpenFileNoFollow(path string, pol OpenPolicy) (*os.File, os.FileInfo, error
 	}
 	return f, info, nil
 }
-
-// afterDirVerifiedHook is a test seam that runs right after a directory
-// component was verified and is held open, so a test can deterministically
-// swap the path underneath the walk. Production leaves it nil.
-var afterDirVerifiedHook func(verifiedPath string)
 
 // windowsSecurityHook is a test seam for deterministically exercising owner and
 // DACL error paths (e.g., foreign owner SIDs) without requiring SeRestorePrivilege.

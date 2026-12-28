@@ -20,7 +20,7 @@ import (
 // checked handles, though a local attacker could still race parent directory
 // replacement between directory verification and child open.
 const (
-	projectSymlinkSupportNote      = "windows FILE_FLAG_OPEN_REPARSE_POINT (intermediate dir swap window remains on Win32)"
+	projectSymlinkSupportNote      = "windows FILE_FLAG_OPEN_REPARSE_POINT with final-path parent checks (NB-FS-01)"
 	projectSkillsPlatformSupported = true
 )
 
@@ -74,7 +74,7 @@ func scanCommandsDirNoFollow(
 	defer hNabd.Close()
 
 	cmdDirPath := filepath.Join(nabdPath, "commands")
-	hCmds, err := safefs.VerifyDirNoReparseWindows(cmdDirPath)
+	hCmds, err := safefs.VerifyChildDirWindows(hNabd, cmdDirPath)
 	if err != nil {
 		return false, mapProjectFSWindowsErr(err)
 	}
@@ -85,6 +85,11 @@ func scanCommandsDirNoFollow(
 		return false, err
 	}
 	defer dirFile.Close()
+	// The listing handle was opened by path; it must be the directory that was
+	// verified, not whatever the path points at now.
+	if err := safefs.SameDirectoryWindows(hCmds, dirFile); err != nil {
+		return false, mapProjectFSWindowsErr(err)
+	}
 
 	var rawEntries []os.DirEntry
 	incomplete := false
@@ -121,7 +126,7 @@ func scanCommandsDirNoFollow(
 		isDir := de.IsDir()
 		isSymlink := de.Type()&os.ModeSymlink != 0
 		readFn := func(maxBytes int64) ([]byte, error) {
-			f, info, oErr := safefs.OpenRegularNoReparseWindows(filepath.Join(cmdDirPath, name))
+			f, info, oErr := safefs.OpenRegularChildWindows(hCmds, filepath.Join(cmdDirPath, name))
 			if oErr != nil {
 				return nil, mapProjectFSWindowsErr(oErr)
 			}
@@ -149,7 +154,7 @@ func scanSkillsDirNoFollow(
 	defer hAgents.Close()
 
 	skillsPath := filepath.Join(agentsPath, "skills")
-	hSkills, err := safefs.VerifyDirNoReparseWindows(skillsPath)
+	hSkills, err := safefs.VerifyChildDirWindows(hAgents, skillsPath)
 	if err != nil {
 		return false, mapProjectFSWindowsErr(err)
 	}
@@ -160,6 +165,9 @@ func scanSkillsDirNoFollow(
 		return false, err
 	}
 	defer dirFile.Close()
+	if err := safefs.SameDirectoryWindows(hSkills, dirFile); err != nil {
+		return false, mapProjectFSWindowsErr(err)
+	}
 
 	var rawEntries []os.DirEntry
 	incomplete := false
@@ -195,13 +203,13 @@ func scanSkillsDirNoFollow(
 		name := de.Name()
 		readHeaderFn := func(maxBytes int64) ([]byte, bool, error) {
 			skillDirPath := filepath.Join(skillsPath, name)
-			hSkill, dErr := safefs.VerifyDirNoReparseWindows(skillDirPath)
+			hSkill, dErr := safefs.VerifyChildDirWindows(hSkills, skillDirPath)
 			if dErr != nil {
 				return nil, false, mapProjectFSWindowsErr(dErr)
 			}
 			defer hSkill.Close()
 
-			f, info, oErr := safefs.OpenRegularNoReparseWindows(filepath.Join(skillDirPath, "SKILL.md"))
+			f, info, oErr := safefs.OpenRegularChildWindows(hSkill, filepath.Join(skillDirPath, "SKILL.md"))
 			if oErr != nil {
 				return nil, false, mapProjectFSWindowsErr(oErr)
 			}
@@ -227,20 +235,20 @@ func readSkillFileNoFollow(root *os.Root, skillName string, maxBytes int64) ([]b
 	defer hAgents.Close()
 
 	skillsPath := filepath.Join(agentsPath, "skills")
-	hSkills, err := safefs.VerifyDirNoReparseWindows(skillsPath)
+	hSkills, err := safefs.VerifyChildDirWindows(hAgents, skillsPath)
 	if err != nil {
 		return nil, mapProjectFSWindowsErr(err)
 	}
 	defer hSkills.Close()
 
 	skillDirPath := filepath.Join(skillsPath, skillName)
-	hSkill, err := safefs.VerifyDirNoReparseWindows(skillDirPath)
+	hSkill, err := safefs.VerifyChildDirWindows(hSkills, skillDirPath)
 	if err != nil {
 		return nil, mapProjectFSWindowsErr(err)
 	}
 	defer hSkill.Close()
 
-	f, info, err := safefs.OpenRegularNoReparseWindows(filepath.Join(skillDirPath, "SKILL.md"))
+	f, info, err := safefs.OpenRegularChildWindows(hSkill, filepath.Join(skillDirPath, "SKILL.md"))
 	if err != nil {
 		return nil, mapProjectFSWindowsErr(err)
 	}
