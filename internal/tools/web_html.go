@@ -43,6 +43,49 @@ type webFetchOutput struct {
 	Content         string `json:"content"`
 }
 
+// webAllowedContentTypes is the complete allowlist for web_fetch bodies.
+// Everything else (PDF, images, audio, video, archives, octet-stream) is
+// binary or opaque and is refused before its bytes can reach the model.
+var webAllowedContentTypes = map[string]bool{
+	"text/plain":            true,
+	"text/html":             true,
+	"text/markdown":         true,
+	"text/csv":              true,
+	"text/xml":              true,
+	"application/json":      true,
+	"application/xml":       true,
+	"application/xhtml+xml": true,
+}
+
+const webAllowedContentTypesHint = "text/plain, text/html, text/markdown, text/csv, text/xml, application/json, application/xml, and application/xhtml+xml"
+
+// parseWebMediaType normalizes a Content-Type header: the media type is
+// lower-cased and parameters such as "; charset=utf-8" are dropped.
+func parseWebMediaType(contentTypeHeader string) (string, map[string]string, error) {
+	mt, params, err := mime.ParseMediaType(strings.TrimSpace(contentTypeHeader))
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid Content-Type header: %w", err)
+	}
+	return strings.ToLower(mt), params, nil
+}
+
+// validateWebContentTypeHeader rejects unsupported media types from the header
+// alone, before any response body is read. An empty header is left to body
+// sniffing in validateContentTypeAndCharset.
+func validateWebContentTypeHeader(contentTypeHeader string) error {
+	if strings.TrimSpace(contentTypeHeader) == "" {
+		return nil
+	}
+	mediaType, _, err := parseWebMediaType(contentTypeHeader)
+	if err != nil {
+		return err
+	}
+	if !webAllowedContentTypes[mediaType] {
+		return fmt.Errorf("unsupported Content-Type %q: only %s are supported", mediaType, webAllowedContentTypesHint)
+	}
+	return nil
+}
+
 // validateContentTypeAndCharset checks MIME type, rejects binary content,
 // validates charset, and converts text to clean valid UTF-8.
 func validateContentTypeAndCharset(contentTypeHeader string, body []byte) (string, string, error) {
@@ -70,10 +113,8 @@ func validateContentTypeAndCharset(contentTypeHeader string, body []byte) (strin
 		params = p
 	}
 
-	switch mediaType {
-	case "text/plain", "text/markdown", "text/html", "application/xhtml+xml", "application/json":
-	default:
-		return "", "", fmt.Errorf("unsupported Content-Type %q: only text/plain, text/markdown, text/html, application/xhtml+xml, and application/json are supported", mediaType)
+	if !webAllowedContentTypes[mediaType] {
+		return "", "", fmt.Errorf("unsupported Content-Type %q: only %s are supported", mediaType, webAllowedContentTypesHint)
 	}
 
 	charset := ""

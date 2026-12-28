@@ -216,6 +216,18 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("creating temp file in %s: %w", dir, err)
 	}
 	tmpPath := tmpFile.Name()
+	// Hold an exclusive lock on the temp file's own handle while it exists so a
+	// concurrent stale-file cleanup cannot remove an active setup operation's
+	// temp file. Closing the handle (or renaming it away) releases the lock.
+	_, locked, lockErr := tryLockSecureTempFile(tmpFile)
+	if lockErr != nil || !locked {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		if lockErr != nil {
+			return fmt.Errorf("locking temporary file for %s: %w", filename, lockErr)
+		}
+		return fmt.Errorf("locking temporary file for %s: file is already locked", filename)
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -254,18 +266,11 @@ func writeSecureFile(dir, filename string, data []byte, perm os.FileMode) error 
 	}
 
 	// os.Rename replaces an existing target atomically (MoveFileEx with
-	// MOVEFILE_REPLACE_EXISTING on Windows). Removing the target first would
-	// open a window with no file at all, and a crash inside it would lose the
-	// key, so removal is only a fallback for a target held open without
-	// FILE_SHARE_DELETE.
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		if runtime.GOOS != "windows" {
-			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
-		}
-		_ = os.Remove(targetPath)
-		if err2 := os.Rename(tmpPath, targetPath); err2 != nil {
-			return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err2)
-		}
+	// MOVEFILE_REPLACE_EXISTING on Windows). The target is never deleted to
+	// force a replacement: on failure the old file keeps its content and the
+	// deferred cleanup removes the staged temp file.
+	if err := renameSecureTempFile(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("renaming %s to %s: %w", tmpPath, targetPath, err)
 	}
 
 	cleanup = false
@@ -305,17 +310,107 @@ func SaveConfigAndKey(configDir string, cfg SavedConfig, apiKey string) error {
 	return nil
 }
 
-// ResetConfig removes only the saved configuration and key files.
+// resetConfigError distinguishes failure to remove the primary configuration
+// and key files from a stale-temporary cleanup failure that happened after
+// those primary files were already deleted. It preserves the underlying
+// errors for errors.Is/errors.As without including file contents.
+type resetConfigError struct {
+	removed    []string
+	failed     []string
+	primaryErr error
+	tempErr    error
+	joined     error
+}
+
+func (e *resetConfigError) Error() string {
+	var b strings.Builder
+	b.WriteString("reset incomplete: ")
+	if len(e.failed) == 0 {
+		if len(e.removed) > 0 {
+			b.WriteString("removed saved configuration and API key files [")
+			b.WriteString(strings.Join(e.removed, ", "))
+			b.WriteString("]")
+		} else {
+			b.WriteString("no saved configuration or API key files remained to remove")
+		}
+		if e.tempErr != nil {
+			b.WriteString("; however stale temporary files remain on disk because stale temporary file cleanup failed: ")
+			b.WriteString(e.tempErr.Error())
+		}
+		return b.String()
+	}
+
+	b.WriteString("primary configuration/key files still on disk (not removed): ")
+	b.WriteString(strings.Join(e.failed, ", "))
+	if len(e.removed) > 0 {
+		b.WriteString("; removed primary files [")
+		b.WriteString(strings.Join(e.removed, ", "))
+		b.WriteString("]")
+	}
+	if e.primaryErr != nil {
+		b.WriteString(": ")
+		b.WriteString(e.primaryErr.Error())
+	}
+	if e.tempErr != nil {
+		b.WriteString("; stale temporary files also remain because stale temporary file cleanup failed: ")
+		b.WriteString(e.tempErr.Error())
+	} else {
+		b.WriteString("; stale temporary file cleanup completed")
+	}
+	return b.String()
+}
+
+func (e *resetConfigError) Unwrap() error { return e.joined }
+
+// ResetConfig removes only the saved configuration and key files, plus stale
+// Nabd temporary secret files left behind by an interrupted setup. The config
+// directory is validated first: a symlinked or non-directory path is rejected
+// before any file is removed. Temporary files are removed only when they match
+// writeSecureFile's exact naming convention, are older than staleSecureTempAge,
+// and are not locked by a live setup operation. Cleanup failures are reported
+// without file contents, and the returned error states precisely which
+// primary files were removed and what remains on disk.
 func ResetConfig(configDir string) error {
+	if strings.TrimSpace(configDir) == "" {
+		return errors.New("configuration directory must not be empty")
+	}
+	info, err := os.Lstat(configDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect Nabd configuration directory %s: %w", configDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing to reset configuration in %s: not a real directory; no keys were deleted", configDir)
+	}
 	files := []string{"config.json", "api_key", "gemini_api_key"}
-	var errs []error
+	var removed, failed []string
+	var primaryErrs []error
 	for _, f := range files {
 		p := filepath.Join(configDir, f)
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
+		if err := os.Remove(p); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			failed = append(failed, f)
+			primaryErrs = append(primaryErrs, err)
+			continue
 		}
+		removed = append(removed, f)
 	}
-	return errors.Join(errs...)
+	primaryErr := errors.Join(primaryErrs...)
+	tempErr := cleanupStaleSecureTempFiles(configDir, time.Now(), nil)
+	if primaryErr == nil && tempErr == nil {
+		return nil
+	}
+	return &resetConfigError{
+		removed:    removed,
+		failed:     failed,
+		primaryErr: primaryErr,
+		tempErr:    tempErr,
+		joined:     errors.Join(primaryErr, tempErr),
+	}
 }
 
 func loadSavedConfig(configDir string) (SavedConfig, error) {
@@ -561,7 +656,12 @@ func runSetupWithOptions(opts setupOptions) int {
 				ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
 				if ans == "y" || ans == "yes" {
 					if err := ResetConfig(opts.ConfigDir); err != nil {
-						fmt.Fprintf(opts.Stderr, "Error resetting configuration: %v\n", err)
+						var rerr *resetConfigError
+						if errors.As(err, &rerr) && len(rerr.failed) == 0 {
+							fmt.Fprintf(opts.Stderr, "Reset incomplete (saved configuration and API keys removed, stale temp cleanup failed): %v\n", err)
+						} else {
+							fmt.Fprintf(opts.Stderr, "Error resetting configuration: %v\n", err)
+						}
 						return 1
 					}
 					fmt.Fprintln(opts.Stdout, "Saved configuration and keys successfully removed.")

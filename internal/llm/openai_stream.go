@@ -309,10 +309,11 @@ func (c *OpenAIClient) downgrade(ctx context.Context, req Request) (*Response, e
 func (c *OpenAIClient) streamOnce(ctx context.Context, body []byte, onDelta func(Delta)) (*Response, error) {
 	secret := c.cfg.APIKey.SecretValue()
 	return runStream(ctx, streamSpec{
-		client:   c.streamHTTP,
-		endpoint: strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions",
-		body:     body,
-		secret:   secret,
+		client:    c.streamHTTP,
+		endpoint:  strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions",
+		wireLimit: maxStreamWireBytes,
+		body:      body,
+		secret:    secret,
 		header: func(r *http.Request) {
 			if secret != "" {
 				r.Header.Set("Authorization", "Bearer "+secret)

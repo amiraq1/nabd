@@ -33,9 +33,11 @@ func openRegularInAuditDir(root *os.Root, baseName string) (*os.File, os.FileInf
 	if err != nil {
 		return nil, nil, err
 	}
-	_ = d.Close()
+	// Keep the verified handle until the child is open: the child must be an
+	// entry of this exact directory, not of whatever the path resolves to later.
+	defer d.Close()
 
-	f, info, err := safefs.OpenRegularNoReparseWindows(filepath.Join(dirPath, baseName))
+	f, info, err := safefs.OpenRegularChildWindows(d, filepath.Join(dirPath, baseName))
 	if err != nil {
 		if errors.Is(err, safefs.ErrSymlink) {
 			return nil, nil, fmt.Errorf("audit: refusing reparse point %s: %w", baseName, err)
@@ -63,7 +65,7 @@ func openRegularForSealInAuditDir(root *os.Root, baseName string) (*os.File, os.
 	if err != nil {
 		return nil, nil, err
 	}
-	_ = d.Close()
+	defer d.Close()
 
 	fullPath := filepath.Join(dirPath, baseName)
 	utf16Path, err := windows.UTF16PtrFromString(fullPath)
@@ -89,6 +91,10 @@ func openRegularForSealInAuditDir(root *os.Root, baseName string) (*os.File, os.
 	if f == nil {
 		_ = windows.CloseHandle(h)
 		return nil, nil, fmt.Errorf("audit: invalid handle for %s", baseName)
+	}
+	if err := safefs.CheckChildOfWindows(d, f); err != nil {
+		_ = f.Close()
+		return nil, nil, err
 	}
 	var bhfi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &bhfi); err != nil {
