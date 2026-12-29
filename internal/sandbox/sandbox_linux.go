@@ -32,6 +32,10 @@ const (
 	// /proc/self/fd/3 names the already-verified open file, not a path that
 	// could have been swapped since verification.
 	bwrapExecPath = "/proc/self/fd/3"
+
+	// workspaceBindFD is the child descriptor number for the opened workspace
+	// root when bind-fd is supported (3=bwrap, 4=limiter, 5=target, 6=workspace).
+	workspaceBindFD = 6
 )
 
 // limiterOverride and probeOverride are test seams. No environment variable
@@ -58,12 +62,20 @@ type backendConfig struct {
 	limiter      string
 	probe        string
 	// bindFD, when non-nil, replaces the runtime detection of bubblewrap
-	// --ro-bind-fd support. Unexported test seam only.
+	// workspace bind-fd support. Unexported test seam only.
 	bindFD *bool
 	// afterProbeRun, when non-nil, runs after the probe has exited and before
 	// the result is accepted. Unexported test seam for deterministic
 	// interleavings; production code never sets it.
 	afterProbeRun func()
+	// afterWorkspaceFDOpen, when non-nil, runs immediately after the workspace
+	// root FD is opened and before mask validation/command construction.
+	// Unexported test seam for deterministic TOCTOU coverage.
+	afterWorkspaceFDOpen func(workspacePath string, workspaceFD *os.File)
+	// afterMaskValidation, when non-nil, runs after workspace-relative mask
+	// validation has completed and before the bwrap command is constructed.
+	// Unexported test seam for deterministic mask-destination replacement.
+	afterMaskValidation func(workspacePath string, workspaceFD *os.File)
 }
 
 func productionConfig() backendConfig {
@@ -302,9 +314,9 @@ func (b *linuxBackend) limiterFile(writableDir string) (*trustedFile, error) {
 	return b.helperFile(limiterBinary, path, writableDir)
 }
 
-// supportsBindFD reports whether the verified bubblewrap implements
-// --ro-bind-fd (bubblewrap 0.10.0 and later). It is detected once, by asking
-// the verified binary itself.
+// supportsBindFD reports whether the verified bubblewrap implements both
+// --bind-fd and --ro-bind-fd. It is detected once by asking the verified
+// binary itself.
 func (b *linuxBackend) supportsBindFD() bool {
 	if b.cfg.bindFD != nil {
 		return *b.cfg.bindFD
@@ -317,7 +329,7 @@ func (b *linuxBackend) supportsBindFD() bool {
 			return
 		}
 		out, _ := cmd.CombinedOutput()
-		b.bindFD = bytes.Contains(out, []byte("--ro-bind-fd"))
+		b.bindFD = bytes.Contains(out, []byte("--bind-fd")) && bytes.Contains(out, []byte("--ro-bind-fd"))
 	})
 	return b.bindFD
 }
@@ -347,6 +359,26 @@ func openTarget(abs string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(fd), canon), nil
 }
+
+// openWorkspaceFD opens the workspace root as an O_PATH directory descriptor
+// without following a final symlink. The descriptor pins the workspace identity
+// for both mask validation and the bwrap bind.
+func openWorkspaceFD(workDir string) (*os.File, error) {
+	fd, err := unix.Open(workDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("stat workspace root: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("workspace root must be a directory")
+	}
+	return os.NewFile(uintptr(fd), workDir), nil
+}
 func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, args ...string) (*Command, error) {
 	if b == nil || !b.Available() {
 		return nil, b.unavailable()
@@ -374,40 +406,124 @@ func (b *linuxBackend) Wrap(ctx context.Context, p Profile, executable string, a
 	return b.wrap(ctx, p, lf, nil, abs, args)
 }
 
-// wrap assembles the bwrap command. When bubblewrap supports --ro-bind-fd the
-// limiter and the target are passed as open descriptors, so bubblewrap mounts
-// exactly the files that were verified and never re-resolves a path. Without
-// it, path binds are used only when the limiter (and a verified target) sit in
-// a root-owned install; otherwise the backend refuses.
+// wrap assembles the bwrap command. When bubblewrap supports workspace bind-fd
+// the workspace, limiter and target are passed as open descriptors so bubblewrap
+// mounts exactly the files/directories that were verified and never re-resolves
+// the workspace root path. Without bind-fd support the backend fails closed; it
+// does not retain a path-based workspace bind fallback.
 func (b *linuxBackend) wrap(ctx context.Context, p Profile, lf, tgt *trustedFile, abs string, args []string) (*Command, error) {
-	if err := validateWorkspaceMasksNoFollow(p.WorkDir, p.MaskedDirs, p.MaskedFiles); err != nil {
+	if !b.supportsBindFD() {
+		return nil, fmt.Errorf("%w: bubblewrap does not support --bind-fd/--ro-bind-fd; refusing path-based workspace bind", ErrUnavailable)
+	}
+	workspaceFD, err := openWorkspaceFD(p.WorkDir)
+	if err != nil {
 		return nil, err
 	}
-	if b.supportsBindFD() {
-		// Descriptor numbers in the child: 3 is bwrap, 4 the limiter, 5 the target.
-		bwrapArgs := buildBwrapArgsBinds(p, fileBind{fd: 4}, fileBind{fd: 5}, args...)
-		if tgt != nil {
-			return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf, tgt})
+	workspaceOwned := true
+	closeWorkspace := func() {
+		if workspaceOwned {
+			_ = workspaceFD.Close()
 		}
-		target, err := openTarget(abs)
-		if err != nil {
-			return nil, err
-		}
-		return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf}, target)
 	}
-	if !lf.systemOwned {
-		return nil, fmt.Errorf("%w: bubblewrap does not support --ro-bind-fd and helper %s is not in a root-owned install; refusing a path-based bind",
-			ErrUnavailable, lf.path)
+	if hook := b.cfg.afterWorkspaceFDOpen; hook != nil {
+		hook(p.WorkDir, workspaceFD)
 	}
-	targetPath := abs
+	if err := validateWorkspaceMasksNoFollowFD(workspaceFD, p.MaskedDirs, p.MaskedFiles); err != nil {
+		closeWorkspace()
+		return nil, err
+	}
+	if hook := b.cfg.afterMaskValidation; hook != nil {
+		hook(p.WorkDir, workspaceFD)
+	}
+	// Descriptor numbers in the child: 3 bwrap, 4 limiter, 5 target, 6 workspace.
+	bwrapArgs := buildBwrapArgsBinds(p, fileBind{fd: 4}, fileBind{fd: 5}, fileBind{fd: workspaceBindFD, writable: p.WritableWorkspace}, args...)
+	// From here bwrapCommand takes ownership of workspaceFD: it closes own on
+	// error and hands it to the Command on success.
+	workspaceOwned = false
 	if tgt != nil {
-		if !tgt.systemOwned {
-			return nil, fmt.Errorf("%w: bubblewrap does not support --ro-bind-fd and %s is not in a root-owned install", ErrUnavailable, tgt.path)
-		}
-		targetPath = tgt.path
+		return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf, tgt}, workspaceFD)
 	}
-	bwrapArgs := buildBwrapArgsBinds(p, fileBind{path: lf.path}, fileBind{path: targetPath}, args...)
-	return b.bwrapCommand(ctx, bwrapArgs, nil)
+	target, err := openTarget(abs)
+	if err != nil {
+		_ = workspaceFD.Close()
+		return nil, err
+	}
+	return b.bwrapCommand(ctx, bwrapArgs, []*trustedFile{lf}, target, workspaceFD)
+}
+
+// validateWorkspaceMasksNoFollowFD checks every mask relative to the pinned
+// workspace root descriptor, using openat with O_NOFOLLOW at each component so
+// no path component (including the root) is re-resolved.
+func validateWorkspaceMasksNoFollowFD(root *os.File, dirs, files []string) error {
+	for _, rel := range dirs {
+		if err := verifyRelativeTargetNoFollowFD(root, rel, true); err != nil {
+			return fmt.Errorf("masked directory %q rejected: %w", rel, err)
+		}
+	}
+	for _, rel := range files {
+		if err := verifyRelativeTargetNoFollowFD(root, rel, false); err != nil {
+			return fmt.Errorf("masked file %q rejected: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+func verifyRelativeTargetNoFollowFD(root *os.File, rel string, wantDir bool) error {
+	if err := validateMaskedRelPath(rel); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(root.Fd()), &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("workspace root must be a non-symlink directory")
+	}
+	var openFDs []int
+	defer func() {
+		for _, fd := range openFDs {
+			_ = unix.Close(fd)
+		}
+	}()
+	dirfd := int(root.Fd())
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		last := i == len(parts)-1
+		flags := unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+		if !last || wantDir {
+			flags |= unix.O_DIRECTORY
+		}
+		fd, err := unix.Openat(dirfd, part, flags, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) {
+				return fmt.Errorf("refusing symlinked path component %q", rel)
+			}
+			return err
+		}
+		openFDs = append(openFDs, fd)
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		// O_PATH|O_NOFOLLOW can open a symlink itself; refuse it explicitly.
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			return fmt.Errorf("refusing symlinked path component %q", rel)
+		}
+		if !last {
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				return fmt.Errorf("intermediate path component in %q is not a directory", rel)
+			}
+			dirfd = fd
+			continue
+		}
+		if wantDir {
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				return fmt.Errorf("expected directory at %q", rel)
+			}
+		} else if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("expected regular file at %q", rel)
+		}
+	}
+	return nil
 }
 
 // limitedBuffer collects at most max bytes and fails the write beyond that, so

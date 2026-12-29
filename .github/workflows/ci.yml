@@ -128,6 +128,7 @@ jobs:
             TestGoVerifySandboxEnforcesProcessLimit \
             TestGoVerifySandboxEnforcesMemoryLimit \
             TestGoVerifySandboxCancellationKillsTheWholeTree \
+            TestGoVerifySandboxDetachedChildCannotWriteAfterReturn \
             TestGoVerifyFailsClosedWhenBubblewrapDisappears \
             TestGoVerifyFailsClosedForMissingAndUntrustedBwrap \
             TestRegistryCloseDoesNotBreakInflightSandboxCommand \
@@ -215,7 +216,9 @@ jobs:
             TestSandboxFDLifecycleCloseIsIdempotent \
             TestSandboxFDLifecycleRepeatedRunsDoNotLeak \
             TestSandboxWrapFDLifecycleRaceFree \
-            TestSandboxOldBubblewrapRequiresSystemInstall \
+            TestSandboxOldBubblewrapFailsClosed \
+            TestSandboxWorkspaceBindSurvivesRootPathSwap \
+            TestSandboxBindFDProbeRequiresBothFlags \
             TestLinuxSandboxDoesNotLeakHostSecrets \
             TestLinuxSandboxProof; do
             grep -qE "^[[:space:]]*--- PASS: ${name} " <<<"$out" || { echo "::error::required test did not pass: ${name}"; exit 1; }

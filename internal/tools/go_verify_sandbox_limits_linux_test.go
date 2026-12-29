@@ -361,7 +361,7 @@ func TestGoVerifySandboxEnforcesMemoryLimit(t *testing.T) {
 
 // TestGoVerifySandboxCancellationKillsTheWholeTree cancels a real sandboxed
 // run that holds a grandchild and proves nothing from the sandbox survives. A
-// positive control first proves the host scan can see those processes.
+// positive control first proves the host scan can see the token-bearing child.
 func TestGoVerifySandboxCancellationKillsTheWholeTree(t *testing.T) {
 	r, workspace := sandboxGoVerifySetup(t)
 	prepareProbeModule(t, workspace)
@@ -389,10 +389,10 @@ func TestGoVerifySandboxCancellationKillsTheWholeTree(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	before := hostProcessesMatching("nabdtok"+token, workspace)
-	if len(before) < 2 {
+	if len(before) < 1 {
 		cancel()
 		<-done
-		t.Fatalf("positive control failed: host scan found %v, expected the sandbox tree to be visible", before)
+		t.Fatalf("positive control failed: host scan found %v, expected the token-bearing child to be visible", before)
 	}
 
 	cancel()

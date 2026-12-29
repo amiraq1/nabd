@@ -1,3 +1,5 @@
+> **Archived report — historical evidence only.** This document applies only to the commits and branches identified below and does not represent the current state of `main`.
+
 # SECURITY_AUDIT
 
 Base: `main` @ `bad09fe`. Branch `audit/deep-review-2026` (worktree `D:\nabd-audit`). Raw logs: `D:\nabd-audit-evidence` (outside the repository).
