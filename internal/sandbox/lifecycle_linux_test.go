@@ -247,8 +247,8 @@ func TestSandboxFDLifecycleAbandonedCommandsReleasedByClose(t *testing.T) {
 		}
 		cmds = append(cmds, c)
 	}
-	if during := openFDCount(t); during < before+20*3 {
-		t.Fatalf("expected each unstarted Command to own 3 descriptors: before=%d during=%d", before, during)
+	if during := openFDCount(t); during < before+20*4 {
+		t.Fatalf("expected each unstarted Command to own 4 descriptors: before=%d during=%d", before, during)
 	}
 	for _, c := range cmds {
 		if err := c.Close(); err != nil {
@@ -606,7 +606,7 @@ func TestSandboxTargetReplacementWhileCommandActive(t *testing.T) {
 		// While children run, os.Process holds one pidfd per child until
 		// Wait. Those are process handles, not backend descriptors, so they
 		// are excluded here and the full count is checked after Wait.
-		if during, kinds := fileFDCount(t); during > beforeFiles+4 {
+		if during, kinds := fileFDCount(t); during > beforeFiles+5 {
 			t.Fatalf("descriptors accumulate with target replacement: before=%d during=%d (gen %d) %v", beforeFiles, during, gen, kinds)
 		}
 	}

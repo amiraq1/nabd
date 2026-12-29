@@ -122,11 +122,14 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 			t.Errorf("missing sandbox flag %q in %v", flag, cmd.cmd.Args)
 		}
 	}
-	if !strings.Contains(joined, "--ro-bind\x00"+dir+"\x00/workspace") {
-		t.Errorf("read-only workspace bind missing")
+	if !strings.Contains(joined, "--ro-bind-fd\x006\x00/workspace") {
+		t.Errorf("read-only workspace bind-fd missing")
 	}
-	if strings.Contains(joined, "--bind\x00"+dir) {
-		t.Errorf("writable workspace bind used for a read-only profile")
+	if strings.Contains(joined, "--bind-fd\x006\x00/workspace") || strings.Contains(joined, dir) {
+		t.Errorf("writable or path-based workspace bind used for a read-only profile")
+	}
+	if len(cmd.cmd.ExtraFiles) != 4 {
+		t.Errorf("ExtraFiles = %d, want bwrap + limiter + target + workspace", len(cmd.cmd.ExtraFiles))
 	}
 	if strings.Contains(joined, "NABD_API_KEY") {
 		t.Errorf("parent secrets leaked into sandbox arguments")
@@ -142,12 +145,16 @@ func TestLinuxWrapConstructsConfinedCommand(t *testing.T) {
 		}
 	}
 	profile.WritableWorkspace = true
+	if err := cmd.Close(); err != nil {
+		t.Fatal(err)
+	}
 	cmd, err = b.Wrap(context.Background(), profile, "/bin/true")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(cmd.cmd.Args, "\x00"), "--bind\x00"+dir+"\x00/workspace") {
-		t.Errorf("writable workspace bind missing")
+	defer cmd.Close()
+	if !strings.Contains(strings.Join(cmd.cmd.Args, "\x00"), "--bind-fd\x006\x00/workspace") {
+		t.Errorf("writable workspace bind-fd missing")
 	}
 }
 

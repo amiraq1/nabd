@@ -31,7 +31,7 @@
 
 ```bash
 pkg install golang git
-go version  # يجب أن يكون 1.26.11 أو أحدث
+go version  # يجب أن يكون 1.27.5 أو أحدث
 git clone https://github.com/amiraq1/nabd.git
 cd nabd
 go mod download

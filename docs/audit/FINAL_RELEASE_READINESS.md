@@ -1,3 +1,5 @@
+> **Archived report — historical evidence only.** This document applies only to the commits and branches identified below and does not represent the current state of `main`.
+
 # Final Release Hardening & Readiness Report — Nabd
 
 - **Repository:** `github.com/amiraq1/nabd`

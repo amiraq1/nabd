@@ -54,6 +54,7 @@ func main(){
    case strings.Contains(mode,"error"): fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"probe failure\"}}\n",id)
    case strings.Contains(mode,"large"): text,_:=json.Marshal(strings.Repeat("X",2<<20)); fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}]}}\n",id,text)
    case strings.Contains(mode,"medium"): text,_:=json.Marshal(strings.Repeat("X",20<<10)); fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}]}}\n",id,text)
+   case strings.Contains(mode,"status"): st,_:=os.ReadFile("/proc/self/status"); lines:=[]string{}; for _,l:=range strings.Split(strings.TrimSuffix(string(st),"\n"),"\n") { for _,k:=range []string{"Seccomp:","CapEff:","NoNewPrivs:"} { if strings.HasPrefix(l,k) { lines=append(lines,l) } } }; text,_:=json.Marshal(strings.Join(lines,"\n")); fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}]}}\n",id,text)
    default: text,_:=json.Marshal(strings.Join(names,"\n")); fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}]}}\n",id,text)
    }
   }
@@ -524,4 +525,40 @@ func TestMCPApprovalIsBoundToConfiguredServerIdentity(t *testing.T) {
 	if out := r.RunApproved(context.Background(), "mcp_call", args, approval); !strings.Contains(out, "disabled") {
 		t.Fatalf("MCP call ran without a sandbox proof: %s", out)
 	}
+}
+
+func TestF24StandardMCPProfileStatus(t *testing.T) {
+	dir, bin := f24Probe(t, "status")
+	out, err := callGuardedMCPForTest(context.Background(), dir, bin, "probe", nil)
+	if err != nil {
+		t.Fatalf("status MCP call failed: %v", err)
+	}
+	fields := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) < 2 {
+			continue
+		}
+		key := strings.TrimSuffix(parts[0], ":")
+		switch key {
+		case "Seccomp", "CapEff", "NoNewPrivs":
+			fields[key] = parts[1]
+		}
+	}
+	seccomp, ok := fields["Seccomp"]
+	if !ok || seccomp != "2" {
+		t.Fatalf("Seccomp = %q, want 2 (output %q)", seccomp, out)
+	}
+	noNewPrivs, ok := fields["NoNewPrivs"]
+	if !ok || noNewPrivs != "1" {
+		t.Fatalf("NoNewPrivs = %q, want 1 (output %q)", noNewPrivs, out)
+	}
+	capEff, ok := fields["CapEff"]
+	if !ok {
+		t.Fatalf("CapEff is missing (output %q)", out)
+	}
+	if _, err := strconv.ParseUint(capEff, 16, 64); err != nil {
+		t.Fatalf("CapEff %q is not hexadecimal: %v", capEff, err)
+	}
+	t.Logf("status: Seccomp=%s NoNewPrivs=%s CapEff=%s", seccomp, noNewPrivs, capEff)
 }

@@ -1,3 +1,5 @@
+> **Archived report — historical evidence only.** This document applies only to the commits and branches identified below and does not represent the current state of `main`.
+
 # TEST_RESULTS
 
 All numbers below were computed from `go test -json` events (per-test `pass`/`fail`/`skip` actions), not from console summaries. Package outcomes are listed separately. Raw files are in `D:\nabd-audit-evidence` (outside the repository).

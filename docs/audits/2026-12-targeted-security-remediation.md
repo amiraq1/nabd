@@ -1,3 +1,5 @@
+> **Archived report — historical evidence only.** This document applies only to the commits and branches identified below and does not represent the current state of `main`.
+
 # Nabd — Targeted Security Remediation, Hardening & Verification
 
 Date: 2026-12-24

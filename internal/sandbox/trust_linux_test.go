@@ -5,6 +5,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -746,16 +747,20 @@ func TestSandboxBindsHelpersByDescriptor(t *testing.T) {
 	}
 	defer cmd.Close()
 	joined := strings.Join(cmd.cmd.Args, "\x00")
-	for _, want := range []string{"--ro-bind-fd\x004\x00/nabd/limiter", "--ro-bind-fd\x005\x00/nabd/target"} {
+	for _, want := range []string{
+		"--ro-bind-fd\x004\x00/nabd/limiter",
+		"--ro-bind-fd\x005\x00/nabd/target",
+		"--ro-bind-fd\x006\x00/workspace",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in %q", want, cmd.cmd.Args)
 		}
 	}
-	if strings.Contains(joined, limiter) || strings.Contains(joined, probe) {
-		t.Fatalf("security failure: helper paths are still passed to bwrap: %q", cmd.cmd.Args)
+	if strings.Contains(joined, limiter) || strings.Contains(joined, probe) || strings.Contains(joined, ws) {
+		t.Fatalf("security failure: helper or workspace paths are still passed to bwrap: %q", cmd.cmd.Args)
 	}
-	if len(cmd.cmd.ExtraFiles) != 3 {
-		t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target", len(cmd.cmd.ExtraFiles))
+	if len(cmd.cmd.ExtraFiles) != 4 {
+		t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target + workspace", len(cmd.cmd.ExtraFiles))
 	}
 	lf, err := os.Stat(limiter)
 	if err != nil {
@@ -765,9 +770,17 @@ func TestSandboxBindsHelpersByDescriptor(t *testing.T) {
 	if err != nil || !os.SameFile(lf, got) {
 		t.Fatalf("descriptor 4 is not the verified limiter: %v", err)
 	}
+	wsi, err := os.Stat(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = cmd.cmd.ExtraFiles[3].Stat()
+	if err != nil || !os.SameFile(wsi, got) {
+		t.Fatalf("descriptor 6 is not the verified workspace: %v", err)
+	}
 }
 
-func TestSandboxOldBubblewrapRequiresSystemInstall(t *testing.T) {
+func TestSandboxOldBubblewrapFailsClosed(t *testing.T) {
 	limiter, probe := helpersFor(t)
 	fake := buildProgram(t, t.TempDir(), "bwrap", markerProgram, "")
 	cfg := testConfig(fake)
@@ -776,12 +789,162 @@ func TestSandboxOldBubblewrapRequiresSystemInstall(t *testing.T) {
 	cfg.bindFD = &noFD
 	b := newTestBackend(t, cfg)
 	_, err := b.Wrap(context.Background(), Profile{WorkDir: t.TempDir(), MemoryLimitBytes: 1 << 30, ProcessLimit: 8}, probe)
-	if os.Geteuid() == 0 {
-		t.Log("root-owned temp dirs satisfy the system-install class; the refusal is exercised for non-root only")
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "--bind-fd") || !strings.Contains(err.Error(), "--ro-bind-fd") {
+		t.Fatalf("security failure: a path-based workspace bind was allowed without bind-fd support: %v", err)
+	}
+}
+
+// TestSandboxWorkspaceBindSurvivesRootPathSwap pins the workspace root by
+// descriptor before a deterministic path swap, then verifies that mask
+// validation and the prepared command both use the original inode.
+func TestSandboxWorkspaceBindSurvivesRootPathSwap(t *testing.T) {
+	for _, writable := range []bool{false, true} {
+		name := "readonly"
+		if writable {
+			name = "writable"
+		}
+		t.Run(name, func(t *testing.T) {
+			limiter, probe := helpersFor(t)
+			fake := buildProgram(t, t.TempDir(), "bwrap", markerProgram, "")
+			cfg := testConfig(fake)
+			cfg.limiter = limiter
+
+			orig := t.TempDir()
+			if err := os.Mkdir(filepath.Join(orig, ".git"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(orig, ".env"), []byte("host-secret"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origInfo, err := os.Stat(orig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoy := t.TempDir()
+			// Invalid masks in the decoy ensure validation would fail if it
+			// re-resolved the workspace path after the swap.
+			if err := os.Symlink("/etc/passwd", filepath.Join(decoy, ".env")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), filepath.Join(decoy, ".git")); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg.afterWorkspaceFDOpen = func(workspacePath string, workspaceFD *os.File) {
+				st, err := workspaceFD.Stat()
+				if err != nil || !os.SameFile(origInfo, st) {
+					t.Errorf("pinned workspace fd does not refer to the original directory: %v", err)
+				}
+				moved := workspacePath + ".moved"
+				if err := os.Rename(workspacePath, moved); err != nil {
+					t.Errorf("rename workspace root: %v", err)
+					return
+				}
+				if err := os.Symlink(decoy, workspacePath); err != nil {
+					t.Errorf("symlink decoy at workspace root: %v", err)
+				}
+			}
+			b := newTestBackend(t, cfg)
+			p := Profile{
+				WorkDir:           orig,
+				WritableWorkspace: writable,
+				MaskedDirs:        []string{".git"},
+				MaskedFiles:       []string{".env"},
+				MemoryLimitBytes:  1 << 30,
+				ProcessLimit:      8,
+			}
+			cmd, err := b.Wrap(context.Background(), p, probe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Close()
+
+			joined := strings.Join(cmd.cmd.Args, "\x00")
+			wantBind := "--ro-bind-fd\x006\x00/workspace"
+			if writable {
+				wantBind = "--bind-fd\x006\x00/workspace"
+			}
+			bindIdx := strings.Index(joined, wantBind)
+			if bindIdx < 0 {
+				t.Fatalf("missing %q in %q", wantBind, cmd.cmd.Args)
+			}
+			if strings.Contains(joined, orig) {
+				t.Fatalf("security failure: workspace path reached bwrap args: %q", cmd.cmd.Args)
+			}
+			for _, want := range []string{
+				"--tmpfs\x00/workspace/.git",
+				"--ro-bind\x00/dev/null\x00/workspace/.env",
+			} {
+				if idx := strings.Index(joined, want); idx <= bindIdx {
+					t.Fatalf("mask %q missing or before workspace bind in %q", want, cmd.cmd.Args)
+				}
+			}
+			if len(cmd.cmd.ExtraFiles) != 4 {
+				t.Fatalf("ExtraFiles = %d, want bwrap + limiter + target + workspace", len(cmd.cmd.ExtraFiles))
+			}
+			st, err := cmd.cmd.ExtraFiles[3].Stat()
+			if err != nil || !os.SameFile(origInfo, st) {
+				t.Fatalf("descriptor 6 is not the original workspace inode: %v", err)
+			}
+		})
+	}
+}
+
+// TestSandboxBindFDProbeRequiresBothFlags checks the runtime --help detection
+// against the verified bwrap binary for every combination of the two required
+// workspace bind flags.
+func TestSandboxBindFDProbeRequiresBothFlags(t *testing.T) {
+	limiter, probe := helpersFor(t)
+	for _, tc := range []struct {
+		name string
+		help string
+		ok   bool
+	}{
+		{"both flags", "--bind-fd FD SRC DEST\n--ro-bind-fd FD SRC DEST\n", true},
+		{"bind-fd only", "--bind-fd FD SRC DEST\n", false},
+		{"ro-bind-fd only", "--ro-bind-fd FD SRC DEST\n", false},
+		{"neither flag", "--ro-bind SRC DEST\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--help" {
+		fmt.Print(%q)
 		return
 	}
-	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "--ro-bind-fd") {
-		t.Fatalf("security failure: a path-based helper bind was allowed for a user-owned install: %v", err)
+	fmt.Println("ORIGINAL")
+}
+`, tc.help)
+			fake := buildProgram(t, t.TempDir(), "bwrap", src, "")
+			cfg := testConfig(fake)
+			cfg.bindFD = nil // exercise --help detection
+			cfg.limiter = limiter
+			b := newTestBackend(t, cfg)
+			cmd, err := b.Wrap(context.Background(), Profile{
+				WorkDir:          t.TempDir(),
+				MemoryLimitBytes: 1 << 30,
+				ProcessLimit:     8,
+			}, probe)
+			if !tc.ok {
+				if !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("security failure: bwrap without both bind-fd flags was accepted: cmd=%v err=%v", cmd, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Close()
+			if !strings.Contains(strings.Join(cmd.cmd.Args, "\x00"), "--ro-bind-fd\x006\x00/workspace") {
+				t.Fatalf("workspace bind-fd missing from %q", cmd.cmd.Args)
+			}
+		})
 	}
 }
 
@@ -806,7 +969,7 @@ func TestSandboxTargetDescriptorSurvivesCancellation(t *testing.T) {
 		_ = cmd.Run()
 		cancel()
 	}
-	if got := openFDCount(t); got > before+2 {
-		t.Fatalf("target descriptors accumulate per call: before=%d after=%d", before, got)
+	if got := openFDCount(t); got > before+4 {
+		t.Fatalf("target and workspace descriptors accumulate per call: before=%d after=%d", before, got)
 	}
 }
